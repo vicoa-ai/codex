@@ -7076,6 +7076,25 @@ impl ChatWidget {
         self.bottom_pane.show_view(Box::new(view));
     }
 
+    /// Apply external approval decision (e.g., from Omnara) to current modal.
+    pub(crate) fn apply_external_approval(
+        &mut self,
+        decision: codex_core::protocol::ReviewDecision,
+    ) -> bool {
+        self.bottom_pane.apply_external_approval(decision)
+    }
+
+    /// Programmatically submit a user text message as if typed in the
+    /// composer. The text will be added to conversation history and sent to
+    /// the agent.
+    pub(crate) fn submit_text_message(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.submit_user_message(text.into());
+    }
+    }
+
     pub(crate) fn token_usage(&self) -> TokenUsage {
         self.token_info
             .as_ref()
