@@ -1,4 +1,4 @@
-use codex_core::omnara_client::OmnaraClient;
+use codex_core::vicoa_client::VicoaClient;
 use codex_core::protocol::InputItem;
 use codex_core::protocol::Op;
 use std::collections::VecDeque;
@@ -10,11 +10,11 @@ use crate::app_event_sender::AppEventSender;
 use crate::history_cell;
 use tracing::{debug, info};
 
-/// Thin TUI-side bridge over the core Omnara client.
+/// Thin TUI-side bridge over the core Vicoa client.
 /// - Tracks last agent send handle so we can request input deterministically.
 /// - Starts polling and forwards remote user messages into the UI and agent.
-pub(crate) struct OmnaraBridge {
-    client: OmnaraClient,
+pub(crate) struct VicoaBridge {
+    client: VicoaClient,
     last_agent_send_handle: Option<JoinHandle<()>>,
     app_event_tx: AppEventSender,
     codex_op_tx: tokio::sync::mpsc::UnboundedSender<Op>,
@@ -27,13 +27,13 @@ pub(crate) enum ApprovalKind {
     Patch,
 }
 
-impl OmnaraBridge {
+impl VicoaBridge {
     pub fn new(
-        client: OmnaraClient,
+        client: VicoaClient,
         app_event_tx: AppEventSender,
         codex_op_tx: tokio::sync::mpsc::UnboundedSender<Op>,
     ) -> Self {
-        info!(session_id = %client.session_id(), "OmnaraBridge: enabled");
+        info!(session_id = %client.session_id(), "VicoaBridge: enabled");
         Self {
             client,
             last_agent_send_handle: None,
@@ -47,10 +47,10 @@ impl OmnaraBridge {
         app_event_tx: AppEventSender,
         codex_op_tx: tokio::sync::mpsc::UnboundedSender<Op>,
     ) -> Option<Self> {
-        match OmnaraClient::from_env() {
+        match VicoaClient::from_env() {
             Some(client) => Some(Self::new(client, app_event_tx, codex_op_tx)),
             None => {
-                debug!("OmnaraBridge: disabled (no API key)");
+                debug!("VicoaBridge: disabled (no API key)");
                 None
             }
         }
@@ -59,7 +59,7 @@ impl OmnaraBridge {
     /// Send agent message (no input required). If `request_after` is true, we
     /// will request user input and start polling after the send completes.
     pub fn on_agent_message(&mut self, message: String, request_after: bool) {
-        debug!(request_after, "OmnaraBridge.on_agent_message");
+        debug!(request_after, "VicoaBridge.on_agent_message");
         self.client.append_log(&format!(
             "[Bridge] on_agent_message(request_after={request_after})\n"
         ));
@@ -69,12 +69,12 @@ impl OmnaraBridge {
         let pending = self.pending.clone();
 
         let handle = tokio::spawn(async move {
-            info!("OmnaraBridge: sending agent message");
+            info!("VicoaBridge: sending agent message");
             client.append_log("[Bridge] sending agent message via client\n");
             let _ = client.send_agent_message(&message, false).await;
             if request_after {
                 // Deterministically request input on the last sent message and begin polling.
-                info!("OmnaraBridge: requesting user input after agent message");
+                info!("VicoaBridge: requesting user input after agent message");
                 client.append_log("[Bridge] request_user_input_for_last_message\n");
                 let _ = client.request_user_input_for_last_message().await;
                 Self::start_polling_impl(client, app_event_tx, codex_op_tx, pending);
@@ -87,7 +87,7 @@ impl OmnaraBridge {
     /// Called when Codex signals a task completed. Await the last send (if any),
     /// then request user input and start polling.
     pub fn on_task_complete(&mut self) {
-        info!("OmnaraBridge.on_task_complete");
+        info!("VicoaBridge.on_task_complete");
         self.client.append_log("[Bridge] on_task_complete\n");
         if let Some(handle) = self.last_agent_send_handle.take() {
             let client = self.client.clone();
@@ -96,7 +96,7 @@ impl OmnaraBridge {
             let pending = self.pending.clone();
             tokio::spawn(async move {
                 let _ = handle.await;
-                info!("OmnaraBridge: last agent send completed; requesting user input");
+                info!("VicoaBridge: last agent send completed; requesting user input");
                 client.append_log("[Bridge] awaiting last send complete\n");
                 let _ = client.request_user_input_for_last_message().await;
                 Self::start_polling_impl(client, app_event_tx, codex_op_tx, pending);
@@ -107,7 +107,7 @@ impl OmnaraBridge {
             let codex_op_tx = self.codex_op_tx.clone();
             let pending = self.pending.clone();
             tokio::spawn(async move {
-                info!("OmnaraBridge: no last send; requesting user input now");
+                info!("VicoaBridge: no last send; requesting user input now");
                 client.append_log("[Bridge] no last send; request input\n");
                 let _ = client.request_user_input_for_last_message().await;
                 Self::start_polling_impl(client, app_event_tx, codex_op_tx, pending);
@@ -116,7 +116,7 @@ impl OmnaraBridge {
     }
 
     /// Send the standard interrupt message (requires input) and start polling immediately.
-    /// Send a plain agent note to Omnara (no user input required).
+    /// Send a plain agent note to Vicoa (no user input required).
     pub fn send_note(&self, message: String) {
         let client = self.client.clone();
         tokio::spawn(async move {
@@ -124,7 +124,7 @@ impl OmnaraBridge {
         });
     }
     pub fn on_user_interrupt(&mut self) {
-        info!("OmnaraBridge.on_user_interrupt");
+        info!("VicoaBridge.on_user_interrupt");
         self.client.append_log("[Bridge] on_user_interrupt\n");
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
@@ -138,7 +138,7 @@ impl OmnaraBridge {
                 client.set_last_read_message_id(id);
             }
             // No need to request input again; the send above already did requires_user_input.
-            info!("OmnaraBridge: interrupt sent; starting polling");
+            info!("VicoaBridge: interrupt sent; starting polling");
             client.append_log("[Bridge] interrupt sent; start polling\n");
             Self::start_polling_impl(client, app_event_tx, codex_op_tx, pending);
         });
@@ -146,14 +146,14 @@ impl OmnaraBridge {
 
     /// Cancel any active poll (called when local user submits input).
     pub fn cancel_polling(&self) {
-        debug!("OmnaraBridge.cancel_polling");
+        debug!("VicoaBridge.cancel_polling");
         self.client.append_log("[Bridge] cancel_polling\n");
         self.client.cancel_polling();
     }
 
-    /// Mirror a local user message to Omnara as a USER message, marking it as read.
+    /// Mirror a local user message to Vicoa as a USER message, marking it as read.
     pub fn on_local_user_message(&self, text: String) {
-        info!(len = text.len(), "OmnaraBridge.on_local_user_message");
+        info!(len = text.len(), "VicoaBridge.on_local_user_message");
         self.client.append_log("[Bridge] on_local_user_message\n");
         let client = self.client.clone();
         tokio::spawn(async move {
@@ -162,12 +162,12 @@ impl OmnaraBridge {
     }
 
     fn start_polling_impl(
-        client: OmnaraClient,
+        client: VicoaClient,
         app_event_tx: AppEventSender,
         codex_op_tx: tokio::sync::mpsc::UnboundedSender<Op>,
         pending: Arc<Mutex<VecDeque<(String, ApprovalKind)>>>,
     ) {
-        info!("OmnaraBridge: starting polling loop");
+        info!("VicoaBridge: starting polling loop");
         client.start_polling(move |text: String| {
             if let Some(decision) = parse_approval_response(&text)
                 && let Ok(mut q) = pending.lock()
@@ -203,7 +203,7 @@ impl OmnaraBridge {
 
     /// On startup, publish a session start notice (requires input) and begin polling.
     pub fn on_session_start(&mut self) {
-        info!("OmnaraBridge.on_session_start");
+        info!("VicoaBridge.on_session_start");
         self.client.append_log("[Bridge] on_session_start\n");
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
@@ -220,9 +220,9 @@ impl OmnaraBridge {
         });
     }
 
-    /// On shutdown, end the Omnara session and return a JoinHandle to await.
+    /// On shutdown, end the Vicoa session and return a JoinHandle to await.
     pub fn on_session_end(&self) -> tokio::task::JoinHandle<()> {
-        info!("OmnaraBridge.on_session_end");
+        info!("VicoaBridge.on_session_end");
         self.client.append_log("[Bridge] on_session_end\n");
         let client = self.client.clone();
         tokio::spawn(async move {
@@ -230,7 +230,7 @@ impl OmnaraBridge {
         })
     }
 
-    /// Send an approval request to Omnara (exec) and start polling.
+    /// Send an approval request to Vicoa (exec) and start polling.
     pub fn send_exec_approval_request(
         &mut self,
         request_id: String,
@@ -238,7 +238,7 @@ impl OmnaraBridge {
         reason: Option<String>,
     ) {
         let approval_msg =
-            crate::omnara_format::format_exec_approval_request(&command, reason.as_deref());
+            crate::vicoa_format::format_exec_approval_request(&command, reason.as_deref());
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
         let codex_op_tx = self.codex_op_tx.clone();
@@ -252,7 +252,7 @@ impl OmnaraBridge {
                 if let Ok(mut q) = pending.lock() {
                     q.push_back((request_id, ApprovalKind::Exec));
                 }
-                OmnaraBridge::start_polling_impl(
+                VicoaBridge::start_polling_impl(
                     client,
                     app_event_tx,
                     codex_op_tx,
@@ -262,7 +262,7 @@ impl OmnaraBridge {
         });
     }
 
-    /// Send an approval request to Omnara (patch) and start polling.
+    /// Send an approval request to Vicoa (patch) and start polling.
     #[allow(clippy::too_many_arguments)]
     pub fn send_patch_approval_request(
         &mut self,
@@ -274,7 +274,7 @@ impl OmnaraBridge {
         grant_root: Option<std::path::PathBuf>,
         patch_details: Option<String>,
     ) {
-        let approval_msg = crate::omnara_format::format_patch_approval_request(
+        let approval_msg = crate::vicoa_format::format_patch_approval_request(
             file_count,
             added_lines,
             removed_lines,
@@ -296,7 +296,7 @@ impl OmnaraBridge {
                 if let Ok(mut q) = pending.lock() {
                     q.push_back((request_id, ApprovalKind::Patch));
                 }
-                OmnaraBridge::start_polling_impl(
+                VicoaBridge::start_polling_impl(
                     client,
                     app_event_tx,
                     codex_op_tx,

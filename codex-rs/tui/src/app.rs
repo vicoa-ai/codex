@@ -282,9 +282,9 @@ impl App {
                 let _ = self.chat_widget.apply_external_approval(decision);
             }
             AppEvent::ExitRequest => {
-                // End Omnara session and wait up to 2 seconds before exiting.
+                // End Vicoa session and wait up to 2 seconds before exiting.
                 self.chat_widget
-                    .end_omnara_session_with_timeout(std::time::Duration::from_secs(2))
+                    .end_vicoa_session_with_timeout(std::time::Duration::from_secs(2))
                     .await;
                 return Ok(false);
             }

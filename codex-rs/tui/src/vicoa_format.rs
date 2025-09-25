@@ -3,7 +3,7 @@ use mcp_types::CallToolResult;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Format patch changes for display in Omnara dashboard.
+/// Format patch changes for display in Vicoa dashboard.
 /// Returns (details_markdown, added_lines, removed_lines).
 pub fn format_patch_details(changes: &HashMap<PathBuf, FileChange>) -> (String, usize, usize) {
     let mut patch_details = String::new();
@@ -65,7 +65,7 @@ pub fn format_patch_details(changes: &HashMap<PathBuf, FileChange>) -> (String, 
     (patch_details, added_lines, removed_lines)
 }
 
-/// Build a complete non-approval Omnara note for a patch apply event.
+/// Build a complete non-approval Vicoa note for a patch apply event.
 /// Includes a summary line, a file list, and formatted diff details.
 pub fn format_patch_note(changes: &HashMap<PathBuf, FileChange>) -> String {
     let file_count = changes.len();
@@ -91,7 +91,7 @@ pub fn format_patch_note(changes: &HashMap<PathBuf, FileChange>) -> String {
     msg
 }
 
-/// Build a concise, styled Omnara note for an executed command, with a trimmed output preview.
+/// Build a concise, styled Vicoa note for an executed command, with a trimmed output preview.
 pub fn format_exec_note(command: &[String], output: &crate::history_cell::CommandOutput) -> String {
     let cmd_str = command.join(" ");
     let ok = output.exit_code == 0;

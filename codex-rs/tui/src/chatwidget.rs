@@ -89,7 +89,7 @@ use self::agent::spawn_agent;
 use self::agent::spawn_agent_from_existing;
 mod session_header;
 use self::session_header::SessionHeader;
-use crate::omnara_integration::OmnaraBridge;
+use crate::vicoa_integration::VicoaBridge;
 use crate::streaming::controller::AppEventHistorySink;
 use crate::streaming::controller::StreamController;
 use std::path::Path;
@@ -112,7 +112,7 @@ use codex_git_tooling::restore_ghost_commit;
 
 const MAX_TRACKED_GHOST_COMMITS: usize = 20;
 use tracing::{debug, info};
-// External approval handled by Omnara bridge via direct ops
+// External approval handled by Vicoa bridge via direct ops
 
 // Track information about an in-flight exec command.
 struct RunningCommand {
@@ -219,8 +219,8 @@ pub(crate) struct ChatWidget {
     // List of ghost commits corresponding to each turn.
     ghost_snapshots: Vec<GhostCommit>,
     ghost_snapshots_disabled: bool,
-    // Optional Omnara bridge (enabled when OMNARA_* env vars are present)
-    omnara: Option<OmnaraBridge>,
+    // Optional Vicoa bridge (enabled when VICOA_* env vars are present)
+    vicoa: Option<VicoaBridge>,
 }
 
 struct UserMessage {
@@ -253,18 +253,18 @@ impl ChatWidget {
         }
     }
 
-    /// End Omnara session with a timeout; best-effort to wait up to `dur`.
-    pub(crate) async fn end_omnara_session_with_timeout(&self, dur: std::time::Duration) {
-        if let Some(omnara) = self.omnara.as_ref() {
-            tracing::info!("ChatWidget.end_omnara_session_with_timeout: ending Omnara session");
-            let handle = omnara.on_session_end();
+    /// End Vicoa session with a timeout; best-effort to wait up to `dur`.
+    pub(crate) async fn end_vicoa_session_with_timeout(&self, dur: std::time::Duration) {
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            tracing::info!("ChatWidget.end_vicoa_session_with_timeout: ending Vicoa session");
+            let handle = vicoa.on_session_end();
             let _ = tokio::time::timeout(dur, handle).await;
         }
     }
     // --- Small event handlers ---
     fn on_session_configured(&mut self, event: codex_core::protocol::SessionConfiguredEvent) {
         tracing::info!(
-            "ChatWidget.on_session_configured: session ready; announcing to Omnara if enabled"
+            "ChatWidget.on_session_configured: session ready; announcing to Vicoa if enabled"
         );
         self.bottom_pane
             .set_history_metadata(event.history_log_id, event.history_entry_count);
@@ -282,9 +282,9 @@ impl ChatWidget {
         }
         // Ask codex-core to enumerate custom prompts for this session.
         self.submit_op(Op::ListCustomPrompts);
-        // Announce session to Omnara and start polling immediately.
-        if let Some(omnara) = self.omnara.as_mut() {
-            omnara.on_session_start();
+        // Announce session to Vicoa and start polling immediately.
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            vicoa.on_session_start();
         }
         if let Some(user_message) = self.initial_user_message.take() {
             self.submit_user_message(user_message);
@@ -296,7 +296,7 @@ impl ChatWidget {
 
     fn on_agent_message(&mut self, message: String) {
         debug!(
-            "ChatWidget.on_agent_message: applying final answer and forwarding to Omnara (if enabled)"
+            "ChatWidget.on_agent_message: applying final answer and forwarding to Vicoa (if enabled)"
         );
         // If we have a stream_controller, then the final agent message is redundant and will be a
         // duplicate of what has already been streamed.
@@ -306,14 +306,14 @@ impl ChatWidget {
         self.flush_answer_stream_with_separator();
         self.handle_stream_finished();
         self.request_redraw();
-        // Forward final agent message to Omnara (no immediate request if a task is running).
-        if let Some(omnara) = self.omnara.as_mut() {
+        // Forward final agent message to Vicoa (no immediate request if a task is running).
+        if let Some(vicoa) = self.vicoa.as_mut() {
             let request_after = !self.bottom_pane.is_task_running();
             debug!(
                 request_after,
-                "ChatWidget.on_agent_message: calling Omnara.on_agent_message"
+                "ChatWidget.on_agent_message: calling Vicoa.on_agent_message"
             );
-            omnara.on_agent_message(message, request_after);
+            vicoa.on_agent_message(message, request_after);
         }
     }
 
@@ -369,7 +369,7 @@ impl ChatWidget {
     }
 
     fn on_task_complete(&mut self, last_agent_message: Option<String>) {
-        info!("ChatWidget.on_task_complete: finalizing stream and requesting Omnara input");
+        info!("ChatWidget.on_task_complete: finalizing stream and requesting Vicoa input");
         // If a stream is currently active, finalize only that stream to flush any tail
         // without emitting stray headers for other streams.
         if let Some(mut controller) = self.stream_controller.take() {
@@ -388,9 +388,9 @@ impl ChatWidget {
             response: last_agent_message.unwrap_or_default(),
         });
         // After task completes, request remote input on the last agent message and start polling.
-        if let Some(omnara) = self.omnara.as_mut() {
-            debug!("ChatWidget.on_task_complete: calling Omnara.on_task_complete");
-            omnara.on_task_complete();
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            debug!("ChatWidget.on_task_complete: calling Vicoa.on_task_complete");
+            vicoa.on_task_complete();
         }
     }
 
@@ -463,10 +463,10 @@ impl ChatWidget {
         }
 
         self.request_redraw();
-        // Send an interruption prompt to Omnara and begin polling immediately.
-        if let Some(omnara) = self.omnara.as_mut() {
-            info!("ChatWidget.on_interrupted_turn: calling Omnara.on_user_interrupt");
-            omnara.on_user_interrupt();
+        // Send an interruption prompt to Vicoa and begin polling immediately.
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            info!("ChatWidget.on_interrupted_turn: calling Vicoa.on_user_interrupt");
+            vicoa.on_user_interrupt();
         }
     }
 
@@ -506,8 +506,8 @@ impl ChatWidget {
     }
 
     fn on_patch_apply_begin(&mut self, event: PatchApplyBeginEvent) {
-        // Prepare details for Omnara before moving changes into the history cell.
-        let changes_for_omnara = event.changes.clone();
+        // Prepare details for Vicoa before moving changes into the history cell.
+        let changes_for_vicoa = event.changes.clone();
 
         self.add_to_history(history_cell::new_patch_event(
             PatchEventType::ApplyBegin {
@@ -517,10 +517,10 @@ impl ChatWidget {
             &self.config.cwd,
         ));
 
-        // Mirror a patch summary to Omnara (non-approval note), using centralized formatting.
-        if let Some(omnara) = self.omnara.as_ref() {
-            let msg = crate::omnara_format::format_patch_note(&changes_for_omnara);
-            omnara.send_note(msg);
+        // Mirror a patch summary to Vicoa (non-approval note), using centralized formatting.
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            let msg = crate::vicoa_format::format_patch_note(&changes_for_vicoa);
+            vicoa.send_note(msg);
         }
     }
 
@@ -672,12 +672,12 @@ impl ChatWidget {
                 formatted_output: ev.formatted_output.clone(),
             };
             cell.complete_call(&ev.call_id, output.clone(), ev.duration);
-            // When the last running command finishes, mirror a concise note to Omnara.
+            // When the last running command finishes, mirror a concise note to Vicoa.
             if self.running_commands.is_empty()
-                && let Some(omnara) = self.omnara.as_ref()
+                && let Some(vicoa) = self.vicoa.as_ref()
             {
-                let msg = crate::omnara_format::format_exec_note(&cmd_for_note, &output);
-                omnara.send_note(msg);
+                let msg = crate::vicoa_format::format_exec_note(&cmd_for_note, &output);
+                vicoa.send_note(msg);
             }
             if cell.should_flush() {
                 self.flush_active_exec_cell();
@@ -711,9 +711,9 @@ impl ChatWidget {
             reason: ev.reason.clone(),
         };
         self.bottom_pane.push_approval_request(request);
-        // Also send remote approval request if Omnara is configured.
-        if let Some(omnara) = self.omnara.as_mut() {
-            omnara.send_exec_approval_request(id, ev.command.clone(), ev.reason);
+        // Also send remote approval request if Vicoa is configured.
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            vicoa.send_exec_approval_request(id, ev.command.clone(), ev.reason);
         }
         self.request_redraw();
     }
@@ -737,11 +737,11 @@ impl ChatWidget {
             grant_root: ev.grant_root.clone(),
         };
         self.bottom_pane.push_approval_request(request);
-        // Also send to Omnara if configured
-        if let Some(omnara) = self.omnara.as_mut() {
+        // Also send to Vicoa if configured
+        if let Some(vicoa) = self.vicoa.as_mut() {
             let file_count = ev.changes.len();
-            let (details, added, removed) = crate::omnara_format::format_patch_details(&ev.changes);
-            omnara.send_patch_approval_request(
+            let (details, added, removed) = crate::vicoa_format::format_patch_details(&ev.changes);
+            vicoa.send_patch_approval_request(
                 id,
                 file_count,
                 added,
@@ -802,19 +802,19 @@ impl ChatWidget {
     pub(crate) fn handle_mcp_begin_now(&mut self, ev: McpToolCallBeginEvent) {
         self.flush_answer_stream_with_separator();
         let cell = history_cell::new_active_mcp_tool_call(ev.invocation.clone());
-        if let Some(omnara) = self.omnara.as_ref() {
-            let msg = crate::omnara_format::format_mcp_begin_note(&ev.invocation);
-            omnara.send_note(msg);
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            let msg = crate::vicoa_format::format_mcp_begin_note(&ev.invocation);
+            vicoa.send_note(msg);
         }
         self.add_to_history(cell);
     }
     pub(crate) fn handle_mcp_end_now(&mut self, ev: McpToolCallEndEvent) {
         self.flush_answer_stream_with_separator();
         let ok = ev.is_success();
-        if let Some(omnara) = self.omnara.as_ref() {
+        if let Some(vicoa) = self.vicoa.as_ref() {
             let msg =
-                crate::omnara_format::format_mcp_end_note(&ev.invocation, &ev.result, ev.duration);
-            omnara.send_note(msg);
+                crate::vicoa_format::format_mcp_end_note(&ev.invocation, &ev.result, ev.duration);
+            vicoa.send_note(msg);
         }
         let cell = history_cell::new_completed_mcp_tool_call(
             80,
@@ -863,7 +863,7 @@ impl ChatWidget {
         let mut rng = rand::rng();
         let placeholder = EXAMPLE_PROMPTS[rng.random_range(0..EXAMPLE_PROMPTS.len())].to_string();
         let codex_op_tx = spawn_agent(config.clone(), app_event_tx.clone(), conversation_manager);
-        let omnara = crate::omnara_integration::OmnaraBridge::from_env(
+        let vicoa = crate::vicoa_integration::VicoaBridge::from_env(
             app_event_tx.clone(),
             codex_op_tx.clone(),
         );
@@ -905,7 +905,7 @@ impl ChatWidget {
             is_review_mode: false,
             ghost_snapshots: Vec::new(),
             ghost_snapshots_disabled: true,
-            omnara,
+            vicoa,
         }
     }
 
@@ -929,7 +929,7 @@ impl ChatWidget {
 
         let codex_op_tx =
             spawn_agent_from_existing(conversation, session_configured, app_event_tx.clone());
-        let omnara = crate::omnara_integration::OmnaraBridge::from_env(
+        let vicoa = crate::vicoa_integration::VicoaBridge::from_env(
             app_event_tx.clone(),
             codex_op_tx.clone(),
         );
@@ -971,7 +971,7 @@ impl ChatWidget {
             is_review_mode: false,
             ghost_snapshots: Vec::new(),
             ghost_snapshots_disabled: true,
-            omnara,
+            vicoa,
         }
     }
 
@@ -1216,10 +1216,10 @@ impl ChatWidget {
     }
 
     fn submit_user_message(&mut self, user_message: UserMessage) {
-        // Cancel any active Omnara polling since a local input is being submitted.
-        debug!("ChatWidget.submit_user_message: cancel Omnara polling (if active)");
-        if let Some(omnara) = self.omnara.as_ref() {
-            omnara.cancel_polling();
+        // Cancel any active Vicoa polling since a local input is being submitted.
+        debug!("ChatWidget.submit_user_message: cancel Vicoa polling (if active)");
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            vicoa.cancel_polling();
         }
         let UserMessage { text, image_paths } = user_message;
         if text.is_empty() && image_paths.is_empty() {
@@ -1258,13 +1258,13 @@ impl ChatWidget {
             self.add_to_history(history_cell::new_user_prompt(text.clone()));
         }
 
-        // Mirror local user text to Omnara UI.
+        // Mirror local user text to Vicoa UI.
         if !text.is_empty()
-            && let Some(omnara) = self.omnara.as_ref()
+            && let Some(vicoa) = self.vicoa.as_ref()
         {
             // Cancel polling is handled at submission start; ensure mirroring too.
-            debug!("ChatWidget.submit_user_message: mirroring local user message to Omnara");
-            omnara.on_local_user_message(text);
+            debug!("ChatWidget.submit_user_message: mirroring local user message to Vicoa");
+            vicoa.on_local_user_message(text);
         }
     }
 
@@ -1763,11 +1763,11 @@ impl ChatWidget {
     }
     /// Forward an `Op` directly to codex.
     pub(crate) fn submit_op(&self, op: Op) {
-        // Cancel Omnara polling when user resolves approvals locally to avoid double resolution.
+        // Cancel Vicoa polling when user resolves approvals locally to avoid double resolution.
         match op {
             Op::ExecApproval { .. } | Op::PatchApproval { .. } => {
-                if let Some(omnara) = self.omnara.as_ref() {
-                    omnara.cancel_polling();
+                if let Some(vicoa) = self.vicoa.as_ref() {
+                    vicoa.cancel_polling();
                 }
             }
             _ => {}
@@ -1960,7 +1960,7 @@ impl ChatWidget {
         self.bottom_pane.show_view(Box::new(view));
     }
 
-    /// Apply external approval decision (e.g., from Omnara) to current modal.
+    /// Apply external approval decision (e.g., from Vicoa) to current modal.
     pub(crate) fn apply_external_approval(
         &mut self,
         decision: codex_core::protocol::ReviewDecision,
