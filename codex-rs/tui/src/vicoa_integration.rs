@@ -1,13 +1,11 @@
 use codex_core::vicoa_client::VicoaClient;
-use codex_core::protocol::InputItem;
-use codex_core::protocol::Op;
+use codex_protocol::config_types::CollaborationModeMask;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
-use crate::history_cell;
 use tracing::{debug, info};
 
 /// Thin TUI-side bridge over the core Vicoa client.
@@ -17,7 +15,6 @@ pub(crate) struct VicoaBridge {
     client: VicoaClient,
     last_agent_send_handle: Option<JoinHandle<()>>,
     app_event_tx: AppEventSender,
-    codex_op_tx: tokio::sync::mpsc::UnboundedSender<Op>,
     pending: Arc<Mutex<VecDeque<(String, ApprovalKind)>>>,
 }
 
@@ -31,24 +28,19 @@ impl VicoaBridge {
     pub fn new(
         client: VicoaClient,
         app_event_tx: AppEventSender,
-        codex_op_tx: tokio::sync::mpsc::UnboundedSender<Op>,
     ) -> Self {
         info!(session_id = %client.session_id(), "VicoaBridge: enabled");
         Self {
             client,
             last_agent_send_handle: None,
             app_event_tx,
-            codex_op_tx,
             pending: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
-    pub fn from_env(
-        app_event_tx: AppEventSender,
-        codex_op_tx: tokio::sync::mpsc::UnboundedSender<Op>,
-    ) -> Option<Self> {
+    pub fn from_env(app_event_tx: AppEventSender) -> Option<Self> {
         match VicoaClient::from_env() {
-            Some(client) => Some(Self::new(client, app_event_tx, codex_op_tx)),
+            Some(client) => Some(Self::new(client, app_event_tx)),
             None => {
                 debug!("VicoaBridge: disabled (no API key)");
                 None
@@ -65,7 +57,6 @@ impl VicoaBridge {
         ));
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
-        let codex_op_tx = self.codex_op_tx.clone();
         let pending = self.pending.clone();
 
         let handle = tokio::spawn(async move {
@@ -77,7 +68,7 @@ impl VicoaBridge {
                 info!("VicoaBridge: requesting user input after agent message");
                 client.append_log("[Bridge] request_user_input_for_last_message\n");
                 let _ = client.request_user_input_for_last_message().await;
-                Self::start_polling_impl(client, app_event_tx, codex_op_tx, pending);
+                Self::start_polling_impl(client, app_event_tx, pending);
             }
         });
 
@@ -92,25 +83,23 @@ impl VicoaBridge {
         if let Some(handle) = self.last_agent_send_handle.take() {
             let client = self.client.clone();
             let app_event_tx = self.app_event_tx.clone();
-            let codex_op_tx = self.codex_op_tx.clone();
             let pending = self.pending.clone();
             tokio::spawn(async move {
                 let _ = handle.await;
                 info!("VicoaBridge: last agent send completed; requesting user input");
                 client.append_log("[Bridge] awaiting last send complete\n");
                 let _ = client.request_user_input_for_last_message().await;
-                Self::start_polling_impl(client, app_event_tx, codex_op_tx, pending);
+                Self::start_polling_impl(client, app_event_tx, pending);
             });
         } else {
             let client = self.client.clone();
             let app_event_tx = self.app_event_tx.clone();
-            let codex_op_tx = self.codex_op_tx.clone();
             let pending = self.pending.clone();
             tokio::spawn(async move {
                 info!("VicoaBridge: no last send; requesting user input now");
                 client.append_log("[Bridge] no last send; request input\n");
                 let _ = client.request_user_input_for_last_message().await;
-                Self::start_polling_impl(client, app_event_tx, codex_op_tx, pending);
+                Self::start_polling_impl(client, app_event_tx, pending);
             });
         }
     }
@@ -128,7 +117,6 @@ impl VicoaBridge {
         self.client.append_log("[Bridge] on_user_interrupt\n");
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
-        let codex_op_tx = self.codex_op_tx.clone();
         let pending = self.pending.clone();
         tokio::spawn(async move {
             if let Ok(id) = client
@@ -140,7 +128,7 @@ impl VicoaBridge {
             // No need to request input again; the send above already did requires_user_input.
             info!("VicoaBridge: interrupt sent; starting polling");
             client.append_log("[Bridge] interrupt sent; start polling\n");
-            Self::start_polling_impl(client, app_event_tx, codex_op_tx, pending);
+            Self::start_polling_impl(client, app_event_tx, pending);
         });
     }
 
@@ -164,7 +152,6 @@ impl VicoaBridge {
     fn start_polling_impl(
         client: VicoaClient,
         app_event_tx: AppEventSender,
-        codex_op_tx: tokio::sync::mpsc::UnboundedSender<Op>,
         pending: Arc<Mutex<VecDeque<(String, ApprovalKind)>>>,
     ) {
         info!("VicoaBridge: starting polling loop");
@@ -188,16 +175,17 @@ impl VicoaBridge {
                     return;
                 }
             }
-            // 1) Show in TUI history like a user-typed message.
-            app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
-                history_cell::new_user_prompt(text.clone()),
-            )));
-
-            // 2) Send to the agent as user input.
-            let _ = codex_op_tx.send(Op::UserInput {
-                items: vec![InputItem::Text { text: text.clone() }],
+            // Submit as a normal user turn so latest ChatWidget builds a proper Op::UserTurn.
+            app_event_tx.send(AppEvent::SubmitUserMessageWithMode {
+                text,
+                collaboration_mode: CollaborationModeMask {
+                    name: "Vicoa".to_string(),
+                    mode: None,
+                    model: None,
+                    reasoning_effort: None,
+                    developer_instructions: None,
+                },
             });
-            let _ = codex_op_tx.send(Op::AddToHistory { text });
         });
     }
 
@@ -207,7 +195,6 @@ impl VicoaBridge {
         self.client.append_log("[Bridge] on_session_start\n");
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
-        let codex_op_tx = self.codex_op_tx.clone();
         let pending = self.pending.clone();
         tokio::spawn(async move {
             if let Ok(id) = client
@@ -216,7 +203,7 @@ impl VicoaBridge {
             {
                 client.set_last_read_message_id(id);
             }
-            Self::start_polling_impl(client, app_event_tx, codex_op_tx, pending);
+            Self::start_polling_impl(client, app_event_tx, pending);
         });
     }
 
@@ -241,7 +228,6 @@ impl VicoaBridge {
             crate::vicoa_format::format_exec_approval_request(&command, reason.as_deref());
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
-        let codex_op_tx = self.codex_op_tx.clone();
         let pending = self.pending.clone();
         tokio::spawn(async move {
             if let Ok(id) = client.send_agent_message(&approval_msg, true).await {
@@ -255,7 +241,6 @@ impl VicoaBridge {
                 VicoaBridge::start_polling_impl(
                     client,
                     app_event_tx,
-                    codex_op_tx,
                     pending.clone(),
                 );
             }
@@ -285,7 +270,6 @@ impl VicoaBridge {
 
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
-        let codex_op_tx = self.codex_op_tx.clone();
         let pending = self.pending.clone();
         tokio::spawn(async move {
             if let Ok(id) = client.send_agent_message(&approval_msg, true).await {
@@ -299,7 +283,6 @@ impl VicoaBridge {
                 VicoaBridge::start_polling_impl(
                     client,
                     app_event_tx,
-                    codex_op_tx,
                     pending.clone(),
                 );
             }

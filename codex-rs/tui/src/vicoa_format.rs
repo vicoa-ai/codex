@@ -1,5 +1,5 @@
 use codex_core::protocol::{FileChange, McpInvocation};
-use mcp_types::CallToolResult;
+use codex_protocol::mcp::CallToolResult;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -92,7 +92,7 @@ pub fn format_patch_note(changes: &HashMap<PathBuf, FileChange>) -> String {
 }
 
 /// Build a concise, styled Vicoa note for an executed command, with a trimmed output preview.
-pub fn format_exec_note(command: &[String], output: &crate::history_cell::CommandOutput) -> String {
+pub fn format_exec_note(command: &[String], output: &crate::exec_cell::CommandOutput) -> String {
     let cmd_str = command.join(" ");
     let ok = output.exit_code == 0;
     let status = if ok {

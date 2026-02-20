@@ -211,6 +211,7 @@ use crate::slash_command::SlashCommand;
 use crate::status::RateLimitSnapshotDisplay;
 use crate::text_formatting::truncate_text;
 use crate::tui::FrameRequester;
+use crate::vicoa_integration::VicoaBridge;
 mod interrupts;
 use self::interrupts::InterruptManager;
 mod agent;
@@ -624,6 +625,8 @@ pub(crate) struct ChatWidget {
     // True once we've attempted a branch lookup for the current CWD.
     status_line_branch_lookup_complete: bool,
     external_editor_state: ExternalEditorState,
+    // Optional Vicoa bridge (enabled when VICOA_* env vars are present).
+    vicoa: Option<VicoaBridge>,
 }
 
 /// Snapshot of active-cell state that affects transcript overlay rendering.
@@ -1063,6 +1066,9 @@ impl ChatWidget {
             cwds: Vec::new(),
             force_reload: true,
         });
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            vicoa.on_session_start();
+        }
         if self.connectors_enabled() {
             self.prefetch_connectors();
         }
@@ -1173,6 +1179,7 @@ impl ChatWidget {
     }
 
     fn on_agent_message(&mut self, message: String) {
+        let vicoa_message = message.clone();
         // If we have a stream_controller, then the final agent message is redundant and will be a
         // duplicate of what has already been streamed.
         if self.stream_controller.is_none() && !message.is_empty() {
@@ -1181,6 +1188,10 @@ impl ChatWidget {
         self.flush_answer_stream_with_separator();
         self.handle_stream_finished();
         self.request_redraw();
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            let request_after = !self.bottom_pane.is_task_running();
+            vicoa.on_agent_message(vicoa_message, request_after);
+        }
     }
 
     fn on_agent_message_delta(&mut self, delta: String) {
@@ -1371,6 +1382,11 @@ impl ChatWidget {
         self.notify(Notification::AgentTurnComplete {
             response: last_agent_message.unwrap_or_default(),
         });
+        if !from_replay
+            && let Some(vicoa) = self.vicoa.as_mut()
+        {
+            vicoa.on_task_complete();
+        }
 
         self.maybe_show_pending_rate_limit_prompt();
     }
@@ -1702,6 +1718,9 @@ impl ChatWidget {
     fn on_interrupted_turn(&mut self, reason: TurnAbortReason) {
         // Finalize, log a gentle prompt, and clear running state.
         self.finalize_turn();
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            vicoa.on_user_interrupt();
+        }
         if reason == TurnAbortReason::Interrupted {
             self.clear_unified_exec_processes();
         }
@@ -2388,6 +2407,9 @@ impl ChatWidget {
 
     pub(crate) fn handle_exec_approval_now(&mut self, ev: ExecApprovalRequestEvent) {
         self.flush_answer_stream_with_separator();
+        let request_id = ev.call_id.clone();
+        let request_command = ev.command.clone();
+        let request_reason = ev.reason.clone();
         let command = shlex::try_join(ev.command.iter().map(String::as_str))
             .unwrap_or_else(|_| ev.command.join(" "));
         self.notify(Notification::ExecApprovalRequested { command });
@@ -2401,11 +2423,40 @@ impl ChatWidget {
         };
         self.bottom_pane
             .push_approval_request(request, &self.config.features);
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            vicoa.send_exec_approval_request(request_id, request_command, request_reason);
+        }
         self.request_redraw();
     }
 
     pub(crate) fn handle_apply_patch_approval_now(&mut self, ev: ApplyPatchApprovalRequestEvent) {
         self.flush_answer_stream_with_separator();
+        let request_id = ev.call_id.clone();
+        let request_reason = ev.reason.clone();
+        let file_count = ev.changes.len();
+        let (added_lines, removed_lines) = ev
+            .changes
+            .values()
+            .fold((0usize, 0usize), |(a, r), ch| match ch {
+                codex_core::protocol::FileChange::Add { content } => {
+                    (a + content.lines().count(), r)
+                }
+                codex_core::protocol::FileChange::Delete { content } => {
+                    (a, r + content.lines().count())
+                }
+                codex_core::protocol::FileChange::Update { unified_diff, .. } => {
+                    let plus = unified_diff
+                        .lines()
+                        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                        .count();
+                    let minus = unified_diff
+                        .lines()
+                        .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                        .count();
+                    (a + plus, r + minus)
+                }
+            });
+        let (patch_details, _added, _removed) = crate::vicoa_format::format_patch_details(&ev.changes);
 
         let request = ApprovalRequest::ApplyPatch {
             id: ev.call_id,
@@ -2415,6 +2466,17 @@ impl ChatWidget {
         };
         self.bottom_pane
             .push_approval_request(request, &self.config.features);
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            vicoa.send_patch_approval_request(
+                request_id,
+                file_count,
+                added_lines,
+                removed_lines,
+                request_reason,
+                ev.grant_root.clone(),
+                Some(patch_details),
+            );
+        }
         self.request_redraw();
         self.notify(Notification::EditApprovalRequested {
             cwd: self.config.cwd.clone(),
@@ -2580,6 +2642,7 @@ impl ChatWidget {
         let mut rng = rand::rng();
         let placeholder = PLACEHOLDERS[rng.random_range(0..PLACEHOLDERS.len())].to_string();
         let codex_op_tx = spawn_agent(config.clone(), app_event_tx.clone(), thread_manager);
+        let vicoa = VicoaBridge::from_env(app_event_tx.clone());
 
         let model_override = model.as_deref();
         let model_for_header = model
@@ -2689,6 +2752,7 @@ impl ChatWidget {
             status_line_branch_pending: false,
             status_line_branch_lookup_complete: false,
             external_editor_state: ExternalEditorState::Closed,
+            vicoa,
         };
 
         widget.prefetch_rate_limits();
@@ -2853,6 +2917,7 @@ impl ChatWidget {
             status_line_branch_pending: false,
             status_line_branch_lookup_complete: false,
             external_editor_state: ExternalEditorState::Closed,
+            vicoa: None,
         };
 
         widget.prefetch_rate_limits();
@@ -2910,6 +2975,7 @@ impl ChatWidget {
         let current_cwd = Some(session_configured.cwd.clone());
         let codex_op_tx =
             spawn_agent_from_existing(conversation, session_configured, app_event_tx.clone());
+        let vicoa = VicoaBridge::from_env(app_event_tx.clone());
 
         let fallback_default = Settings {
             model: header_model.clone(),
@@ -3006,6 +3072,7 @@ impl ChatWidget {
             status_line_branch_pending: false,
             status_line_branch_lookup_complete: false,
             external_editor_state: ExternalEditorState::Closed,
+            vicoa,
         };
 
         widget.prefetch_rate_limits();
@@ -3694,6 +3761,9 @@ impl ChatWidget {
             self.refresh_queued_user_messages();
             return;
         }
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            vicoa.cancel_polling();
+        }
 
         let UserMessage {
             text,
@@ -3884,6 +3954,7 @@ impl ChatWidget {
         }
 
         // Show replayable user content in conversation history.
+        let vicoa_mirror_text = (!text.is_empty()).then_some(text.clone());
         if !text.is_empty() {
             let local_image_paths = local_images.into_iter().map(|img| img.path).collect();
             self.add_to_history(history_cell::new_user_prompt(
@@ -3902,6 +3973,11 @@ impl ChatWidget {
         }
 
         self.needs_final_message_separator = false;
+        if let Some(text) = vicoa_mirror_text
+            && let Some(vicoa) = self.vicoa.as_ref()
+        {
+            vicoa.on_local_user_message(text);
+        }
     }
 
     /// Restore the blocked submission draft without losing mention resolution state.

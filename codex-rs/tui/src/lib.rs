@@ -112,6 +112,8 @@ pub mod update_action;
 mod update_prompt;
 mod updates;
 mod version;
+mod vicoa_format;
+mod vicoa_integration;
 
 mod wrapping;
 
@@ -131,6 +133,17 @@ pub async fn run_main(
     mut cli: Cli,
     codex_linux_sandbox_exe: Option<PathBuf>,
 ) -> std::io::Result<AppExitInfo> {
+    // Wire Vicoa CLI flags into env vars consumed by the TUI bridge.
+    if let Some(api_key) = &cli.vicoa_api_key {
+        unsafe { std::env::set_var("VICOA_API_KEY", api_key) };
+    }
+    if let Some(api_url) = &cli.vicoa_api_url {
+        unsafe { std::env::set_var("VICOA_API_URL", api_url) };
+    }
+    if let Some(session_id) = &cli.vicoa_session_id {
+        unsafe { std::env::set_var("VICOA_SESSION_ID", session_id) };
+    }
+
     let (sandbox_mode, approval_policy) = if cli.full_auto {
         (
             Some(SandboxMode::WorkspaceWrite),

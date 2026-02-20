@@ -1673,6 +1673,11 @@ impl App {
             AppEvent::CodexOp(op) => {
                 self.chat_widget.submit_op(op);
             }
+            AppEvent::ResolveApproval { decision } => {
+                if self.chat_widget.apply_external_approval(decision) {
+                    tui.frame_requester().schedule_frame();
+                }
+            }
             AppEvent::DiffResult(text) => {
                 // Clear the in-progress state in the bottom pane
                 self.chat_widget.on_diff_complete();

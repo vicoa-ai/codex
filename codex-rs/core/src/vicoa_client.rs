@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::git_diff_tracker::GitDiffTracker;
+use crate::error::UnexpectedResponseError;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -74,6 +75,20 @@ struct PendingMessage {
 }
 
 impl VicoaClient {
+    fn map_reqwest_error(err: reqwest::Error) -> crate::error::CodexErr {
+        crate::error::CodexErr::Stream(err.to_string(), None)
+    }
+
+    fn unexpected_status(status: reqwest::StatusCode, body: String) -> crate::error::CodexErr {
+        crate::error::CodexErr::UnexpectedStatus(UnexpectedResponseError {
+            status,
+            body,
+            url: None,
+            cf_ray: None,
+            request_id: None,
+        })
+    }
+
     /// Construct a client from env vars. Returns None when not configured.
     /// Env vars:
     /// - VICOA_API_KEY (required to enable)
@@ -111,13 +126,18 @@ impl VicoaClient {
         };
         let url = self.url("/api/v1/sessions/end");
         info!(url = %url, "Vicoa end_session: POST");
-        let resp = self.auth(self.http.post(url)).json(&req).send().await?;
+        let resp = self
+            .auth(self.http.post(url))
+            .json(&req)
+            .send()
+            .await
+            .map_err(Self::map_reqwest_error)?;
         let status = resp.status();
         debug!(status = %status, "Vicoa end_session: response status");
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             error!(status = %status, body = %text, "Vicoa end_session: error");
-            return Err(crate::error::CodexErr::UnexpectedStatus(status, text));
+            return Err(Self::unexpected_status(status, text));
         }
         info!("Vicoa end_session: success");
         Ok(())
@@ -150,15 +170,20 @@ impl VicoaClient {
         };
         let url = self.url("/api/v1/messages/user");
         info!(url = %url, "Vicoa send_user_message: POST");
-        let resp = self.auth(self.http.post(url)).json(&req).send().await?;
+        let resp = self
+            .auth(self.http.post(url))
+            .json(&req)
+            .send()
+            .await
+            .map_err(Self::map_reqwest_error)?;
         let status = resp.status();
         debug!(status = %status, "Vicoa send_user_message: response status");
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             error!(status = %status, body = %text, "Vicoa send_user_message: error");
-            return Err(crate::error::CodexErr::UnexpectedStatus(status, text));
+            return Err(Self::unexpected_status(status, text));
         }
-        let parsed: UserMessageResp = resp.json().await?;
+        let parsed: UserMessageResp = resp.json().await.map_err(Self::map_reqwest_error)?;
         info!(message_id = %parsed.message_id, "Vicoa send_user_message: success");
         Ok(parsed.message_id)
     }
@@ -245,7 +270,12 @@ impl VicoaClient {
             requires_user_input,
             content
         ));
-        let resp = self.auth(self.http.post(url)).json(&body).send().await?;
+        let resp = self
+            .auth(self.http.post(url))
+            .json(&body)
+            .send()
+            .await
+            .map_err(Self::map_reqwest_error)?;
 
         let status = resp.status();
         debug!(status = %status, "Vicoa send_agent_message: response status");
@@ -253,10 +283,10 @@ impl VicoaClient {
             let text = resp.text().await.unwrap_or_default();
             error!(status = %status, body = %text, "Vicoa send_agent_message: error");
             self.append_log(&format!("Response Status: {status}\nBody: {text}\n\n"));
-            return Err(crate::error::CodexErr::UnexpectedStatus(status, text));
+            return Err(Self::unexpected_status(status, text));
         }
 
-        let parsed: AgentMessageResponse = resp.json().await?;
+        let parsed: AgentMessageResponse = resp.json().await.map_err(Self::map_reqwest_error)?;
         self.append_log(&format!(
             "Response Status: {}\nMessage ID: {}\n\u{2713} Message sent successfully\n\n",
             status, parsed.message_id
@@ -296,14 +326,18 @@ impl VicoaClient {
             chrono::Utc::now().to_rfc3339(),
             url
         ));
-        let resp = self.auth(self.http.patch(url)).send().await?;
+        let resp = self
+            .auth(self.http.patch(url))
+            .send()
+            .await
+            .map_err(Self::map_reqwest_error)?;
         let status = resp.status();
         debug!(status = %status, "request_user_input: response status");
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             error!(status = %status, body = %text, "request_user_input: error");
             self.append_log(&format!("Response Status: {status}\nBody: {text}\n\n"));
-            return Err(crate::error::CodexErr::UnexpectedStatus(status, text));
+            return Err(Self::unexpected_status(status, text));
         }
         info!("request_user_input: success");
         self.append_log("\u{2713} Request user input updated successfully\n\n");

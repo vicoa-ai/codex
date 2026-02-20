@@ -75,6 +75,11 @@ pub(crate) enum AppEvent {
     /// bubbling channels through layers of widgets.
     CodexOp(codex_core::protocol::Op),
 
+    /// Resolve an active approval modal using an external decision source.
+    ResolveApproval {
+        decision: codex_core::protocol::ReviewDecision,
+    },
+
     /// Kick off an asynchronous file search for the given query (text after
     /// the `@`). Previous searches may be cancelled by the app layer so there
     /// is at most one in-flight search.
