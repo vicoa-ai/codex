@@ -1,5 +1,6 @@
 use crate::bottom_pane::ApprovalRequest;
 use crate::render::renderable::Renderable;
+use codex_core::protocol::ReviewDecision;
 use codex_protocol::request_user_input::RequestUserInputEvent;
 use crossterm::event::KeyEvent;
 
@@ -70,5 +71,10 @@ pub(crate) trait BottomPaneView: Renderable {
         request: RequestUserInputEvent,
     ) -> Option<RequestUserInputEvent> {
         Some(request)
+    }
+
+    /// Try to resolve an active approval request from an external source.
+    fn try_external_approval(&mut self, _decision: ReviewDecision) -> bool {
+        false
     }
 }

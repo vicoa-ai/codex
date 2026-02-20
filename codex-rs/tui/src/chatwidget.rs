@@ -7093,7 +7093,6 @@ impl ChatWidget {
         }
         self.submit_user_message(text.into());
     }
-    }
 
     pub(crate) fn token_usage(&self) -> TokenUsage {
         self.token_info

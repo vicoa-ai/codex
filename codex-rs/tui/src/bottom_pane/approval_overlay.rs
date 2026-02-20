@@ -328,6 +328,30 @@ impl BottomPaneView for ApprovalOverlay {
         self.enqueue_request(request);
         None
     }
+
+    fn try_external_approval(&mut self, decision: ReviewDecision) -> bool {
+        if self.current_complete {
+            return false;
+        }
+
+        let Some(variant) = self.current_variant.as_ref() else {
+            return false;
+        };
+
+        match variant {
+            ApprovalVariant::Exec { id, command, .. } => {
+                self.handle_exec_decision(id, command, decision);
+            }
+            ApprovalVariant::ApplyPatch { id, .. } => {
+                self.handle_patch_decision(id, decision);
+            }
+            ApprovalVariant::McpElicitation { .. } => return false,
+        }
+
+        self.current_complete = true;
+        self.advance_queue();
+        true
+    }
 }
 
 impl Renderable for ApprovalOverlay {
