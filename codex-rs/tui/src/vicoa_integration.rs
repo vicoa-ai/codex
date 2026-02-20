@@ -211,7 +211,7 @@ impl VicoaBridge {
         let pending = self.pending.clone();
         tokio::spawn(async move {
             if let Ok(id) = client
-                .send_agent_message("Codex session started - waiting for your input...", true)
+                .send_agent_message("Codex session started, waiting for your input...", true)
                 .await
             {
                 client.set_last_read_message_id(id);

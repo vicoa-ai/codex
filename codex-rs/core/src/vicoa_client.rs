@@ -89,7 +89,7 @@ impl VicoaClient {
         };
         let base_url = std::env::var("VICOA_API_URL")
             .ok()
-            .unwrap_or_else(|| "https://api.vibecodeanywhere.com:8443".to_string());
+            .unwrap_or_else(|| "https://api.vicoa.ai:8443".to_string());
         let session_id = std::env::var("VICOA_SESSION_ID")
             .ok()
             .and_then(|s| uuid::Uuid::parse_str(&s).ok())
