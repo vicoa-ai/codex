@@ -157,3 +157,156 @@ Guiding Principles
   - Logs and existing TUI behavior preserved
   - Integration files are self-contained and referenced above
 
+---
+
+Codex Wrapper Maintenance Playbook (Vicoa)
+
+This section is the operational checklist for maintainers.
+
+1) Build Locally (for `vicoa codex`)
+
+- Build Codex CLI binary:
+
+```bash
+cd src/integrations/cli_wrappers/codex/codex-rs
+cargo build --release -p codex-cli
+```
+
+- Run binary directly:
+
+```bash
+./target/release/codex --version
+```
+
+- Make `vicoa codex` use the locally built binary:
+
+```bash
+export VICOA_CODEX_PATH="$PWD/target/release/codex"
+# then from repo root:
+vicoa codex
+```
+
+Notes:
+- If `VICOA_CODEX_PATH` is unset, launcher falls back to packaged wheel binary at `src/vicoa/_bin/codex/<platform>/codex`.
+- `--version` and TUI header version come from build-time `CODEX_BUILD_VERSION` (git-derived by default, overrideable).
+
+2) Keep Vicoa Codex Fork Up To Date with `openai/codex`
+
+Submodule repo remotes:
+- `openai`: upstream OpenAI codex
+- `origin`: `vicoa-ai/codex`
+
+Recommended update flow:
+
+```bash
+cd src/integrations/cli_wrappers/codex
+git fetch openai
+git checkout vicoa-main
+git rebase openai/main
+```
+
+Resolve conflicts by:
+- Preserving Vicoa integration files:
+  - `codex-rs/core/src/vicoa_client.rs`
+  - `codex-rs/core/src/git_diff_tracker.rs`
+  - `codex-rs/tui/src/vicoa_integration.rs`
+  - `codex-rs/tui/src/vicoa_format.rs`
+  - any Vicoa wiring in `tui/src/chatwidget.rs`, `tui/src/app.rs`, `tui/src/app_event.rs`, `tui/src/lib.rs`
+- Taking latest upstream API shapes for protocol/event/model changes, then adapting Vicoa code to compile.
+
+Validation after rebase:
+
+```bash
+cd codex-rs
+cargo check -p codex-cli -p codex-tui
+```
+
+Then push fork:
+
+```bash
+cd ..
+git push origin vicoa-main
+```
+
+3) Local End-to-End Test with Vicoa
+
+Start Vicoa services (repo root):
+
+```bash
+./dev-start.sh
+```
+
+Run Codex with Vicoa wiring:
+
+```bash
+cd src/integrations/cli_wrappers/codex/codex-rs
+export VICOA_CODEX_PATH="$PWD/target/release/codex"
+export VICOA_API_KEY="<agent_api_key>"
+export VICOA_API_URL="http://localhost:8001"   # adjust to your servers API URL
+export VICOA_SESSION_ID="test-session-001"
+cd /path/to/vicoa-backend
+vicoa codex
+```
+
+Smoke-test checklist:
+- Session start appears in Vicoa dashboard.
+- Agent messages mirror into Vicoa.
+- Remote user message from Vicoa appears in TUI and reaches Codex agent.
+- Exec/Patch approvals:
+  - prompt appears in Vicoa with options
+  - choosing Yes/Always/No resolves local TUI approval.
+- Local user input cancels polling and continues normal turn flow.
+
+4) Version Semantics
+
+- OpenAI source workspace version may remain `0.0.0` in `codex-rs/Cargo.toml`.
+- Vicoa build injects a real build identifier at compile time:
+  - preferred: `CODEX_BUILD_VERSION` env var
+  - fallback: git describe from `rust-v*` tags
+- Example displayed version:
+  - `0.0.2504301132-3602-g4fe4493ea`
+  - suffix `-dirty` means local uncommitted changes were present during build.
+
+Set an explicit version during build (optional):
+
+```bash
+CODEX_BUILD_VERSION=0.104.0 cargo build --release -p codex-cli
+```
+
+5) Release Process When Shipping a New `vicoa` CLI
+
+There are two repos involved:
+- Submodule: `vicoa-ai/codex`
+- Parent: `vicoa-ai/vicoa-backend`
+
+Release checklist:
+
+1. Update submodule (`vicoa-ai/codex`) and merge PR there.
+2. In parent repo, bump submodule pointer and merge PR.
+3. Verify wheel-packaged binaries are built by release workflow:
+   - `.github/workflows/build-codex-wheels.yml`
+4. Confirm packaged binary exists for each target:
+   - `src/vicoa/_bin/codex/darwin-arm64/codex`
+   - `src/vicoa/_bin/codex/darwin-x64/codex`
+   - `src/vicoa/_bin/codex/linux-x64/codex`
+   - `src/vicoa/_bin/codex/win-x64/codex.exe`
+5. Smoke test published artifact:
+
+```bash
+python -m vicoa --agent codex -- --version
+python -m vicoa codex
+```
+
+6. Publish `vicoa` package release (PyPI) only after binary smoke tests pass.
+
+6) PR Structure for Codex Upgrades
+
+Use two PRs:
+- PR A (`vicoa-ai/codex`): upstream sync + Vicoa integration fixes.
+- PR B (`vicoa-ai/vicoa-backend`): submodule pointer update only.
+
+In PR A include:
+- upstream baseline commit used (`openai/main` SHA/date)
+- list of Vicoa-specific files touched
+- `cargo check -p codex-cli -p codex-tui` result
+- note on any known warnings (for example existing dead_code warnings).
