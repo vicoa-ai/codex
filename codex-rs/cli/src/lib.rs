@@ -2,6 +2,11 @@ pub mod debug_sandbox;
 mod exit_status;
 pub mod login;
 
+pub const CODEX_BUILD_VERSION: &str = match option_env!("CODEX_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 use clap::Parser;
 use codex_utils_cli::CliConfigOverrides;
 
