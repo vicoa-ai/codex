@@ -325,6 +325,15 @@ pub(crate) enum AppEvent {
         collaboration_mode: CollaborationModeMask,
     },
 
+    /// Submit a user message received from Vicoa remote polling.
+    ///
+    /// This should be treated as user input for Codex, but must not be mirrored
+    /// back to Vicoa to avoid echo loops.
+    SubmitVicoaRemoteMessage {
+        text: String,
+        collaboration_mode: CollaborationModeMask,
+    },
+
     /// Open the approval popup.
     FullScreenApprovalRequest(ApprovalRequest),
 

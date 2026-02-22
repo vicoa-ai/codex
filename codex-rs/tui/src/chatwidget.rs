@@ -655,6 +655,7 @@ pub(crate) struct ActiveCellTranscriptKey {
 
 pub(crate) struct UserMessage {
     text: String,
+    mirror_to_vicoa: bool,
     local_images: Vec<LocalImageAttachment>,
     /// Remote image attachments represented as URLs (for example data URLs)
     /// provided by app-server clients.
@@ -670,6 +671,7 @@ impl From<String> for UserMessage {
     fn from(text: String) -> Self {
         Self {
             text,
+            mirror_to_vicoa: true,
             local_images: Vec::new(),
             remote_image_urls: Vec::new(),
             // Plain text conversion has no UI element ranges.
@@ -683,6 +685,7 @@ impl From<&str> for UserMessage {
     fn from(text: &str) -> Self {
         Self {
             text: text.to_string(),
+            mirror_to_vicoa: true,
             local_images: Vec::new(),
             remote_image_urls: Vec::new(),
             // Plain text conversion has no UI element ranges.
@@ -711,6 +714,7 @@ pub(crate) fn create_initial_user_message(
             .collect();
         Some(UserMessage {
             text,
+            mirror_to_vicoa: true,
             local_images,
             remote_image_urls: Vec::new(),
             text_elements,
@@ -726,6 +730,7 @@ pub(crate) fn create_initial_user_message(
 fn remap_placeholders_for_message(message: UserMessage, next_label: &mut usize) -> UserMessage {
     let UserMessage {
         text,
+        mirror_to_vicoa,
         text_elements,
         local_images,
         remote_image_urls,
@@ -734,6 +739,7 @@ fn remap_placeholders_for_message(message: UserMessage, next_label: &mut usize) 
     if local_images.is_empty() {
         return UserMessage {
             text,
+            mirror_to_vicoa,
             text_elements,
             local_images,
             remote_image_urls,
@@ -790,6 +796,7 @@ fn remap_placeholders_for_message(message: UserMessage, next_label: &mut usize) 
 
     UserMessage {
         text: rebuilt,
+        mirror_to_vicoa,
         local_images: remapped_images,
         remote_image_urls,
         text_elements: rebuilt_elements,
@@ -1382,9 +1389,7 @@ impl ChatWidget {
         self.notify(Notification::AgentTurnComplete {
             response: last_agent_message.unwrap_or_default(),
         });
-        if !from_replay
-            && let Some(vicoa) = self.vicoa.as_mut()
-        {
+        if !from_replay && let Some(vicoa) = self.vicoa.as_mut() {
             vicoa.on_task_complete();
         }
 
@@ -1753,6 +1758,7 @@ impl ChatWidget {
 
         let existing_message = UserMessage {
             text: self.bottom_pane.composer_text(),
+            mirror_to_vicoa: true,
             text_elements: self.bottom_pane.composer_text_elements(),
             local_images: self.bottom_pane.composer_local_images(),
             remote_image_urls: self.bottom_pane.remote_image_urls(),
@@ -1769,6 +1775,7 @@ impl ChatWidget {
 
         let mut combined = UserMessage {
             text: String::new(),
+            mirror_to_vicoa: true,
             text_elements: Vec::new(),
             local_images: Vec::new(),
             remote_image_urls: Vec::new(),
@@ -1808,6 +1815,7 @@ impl ChatWidget {
     fn restore_user_message_to_composer(&mut self, user_message: UserMessage) {
         let UserMessage {
             text,
+            mirror_to_vicoa: _mirror_to_vicoa,
             local_images,
             remote_image_urls,
             text_elements,
@@ -2434,29 +2442,30 @@ impl ChatWidget {
         let request_id = ev.call_id.clone();
         let request_reason = ev.reason.clone();
         let file_count = ev.changes.len();
-        let (added_lines, removed_lines) = ev
-            .changes
-            .values()
-            .fold((0usize, 0usize), |(a, r), ch| match ch {
-                codex_core::protocol::FileChange::Add { content } => {
-                    (a + content.lines().count(), r)
-                }
-                codex_core::protocol::FileChange::Delete { content } => {
-                    (a, r + content.lines().count())
-                }
-                codex_core::protocol::FileChange::Update { unified_diff, .. } => {
-                    let plus = unified_diff
-                        .lines()
-                        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-                        .count();
-                    let minus = unified_diff
-                        .lines()
-                        .filter(|l| l.starts_with('-') && !l.starts_with("---"))
-                        .count();
-                    (a + plus, r + minus)
-                }
-            });
-        let (patch_details, _added, _removed) = crate::vicoa_format::format_patch_details(&ev.changes);
+        let (added_lines, removed_lines) =
+            ev.changes
+                .values()
+                .fold((0usize, 0usize), |(a, r), ch| match ch {
+                    codex_core::protocol::FileChange::Add { content } => {
+                        (a + content.lines().count(), r)
+                    }
+                    codex_core::protocol::FileChange::Delete { content } => {
+                        (a, r + content.lines().count())
+                    }
+                    codex_core::protocol::FileChange::Update { unified_diff, .. } => {
+                        let plus = unified_diff
+                            .lines()
+                            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                            .count();
+                        let minus = unified_diff
+                            .lines()
+                            .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                            .count();
+                        (a + plus, r + minus)
+                    }
+                });
+        let (patch_details, _added, _removed) =
+            crate::vicoa_format::format_patch_details(&ev.changes);
 
         let request = ApprovalRequest::ApplyPatch {
             id: ev.call_id,
@@ -3193,6 +3202,7 @@ impl ChatWidget {
                     let remote_image_urls = self.take_remote_image_urls();
                     let user_message = UserMessage {
                         text,
+                        mirror_to_vicoa: true,
                         local_images,
                         remote_image_urls,
                         text_elements,
@@ -3221,6 +3231,7 @@ impl ChatWidget {
                     let remote_image_urls = self.take_remote_image_urls();
                     let user_message = UserMessage {
                         text,
+                        mirror_to_vicoa: true,
                         local_images,
                         remote_image_urls,
                         text_elements,
@@ -3614,6 +3625,7 @@ impl ChatWidget {
                 let remote_image_urls = self.take_remote_image_urls();
                 let user_message = UserMessage {
                     text: prepared_args,
+                    mirror_to_vicoa: true,
                     local_images,
                     remote_image_urls,
                     text_elements: prepared_elements,
@@ -3767,6 +3779,7 @@ impl ChatWidget {
 
         let UserMessage {
             text,
+            mirror_to_vicoa,
             local_images,
             remote_image_urls,
             text_elements,
@@ -3954,7 +3967,7 @@ impl ChatWidget {
         }
 
         // Show replayable user content in conversation history.
-        let vicoa_mirror_text = (!text.is_empty()).then_some(text.clone());
+        let vicoa_mirror_text = (mirror_to_vicoa && !text.is_empty()).then_some(text.clone());
         if !text.is_empty() {
             let local_image_paths = local_images.into_iter().map(|img| img.path).collect();
             self.add_to_history(history_cell::new_user_prompt(
@@ -6813,6 +6826,23 @@ impl ChatWidget {
         text: String,
         collaboration_mode: CollaborationModeMask,
     ) {
+        self.submit_user_message_with_mode_and_source(text, collaboration_mode, true);
+    }
+
+    pub(crate) fn submit_vicoa_remote_message_with_mode(
+        &mut self,
+        text: String,
+        collaboration_mode: CollaborationModeMask,
+    ) {
+        self.submit_user_message_with_mode_and_source(text, collaboration_mode, false);
+    }
+
+    fn submit_user_message_with_mode_and_source(
+        &mut self,
+        text: String,
+        collaboration_mode: CollaborationModeMask,
+        mirror_to_vicoa: bool,
+    ) {
         if self.agent_turn_running
             && self.active_collaboration_mask.as_ref() != Some(&collaboration_mode)
         {
@@ -6825,6 +6855,7 @@ impl ChatWidget {
         let should_queue = self.is_plan_streaming_in_tui();
         let user_message = UserMessage {
             text,
+            mirror_to_vicoa,
             local_images: Vec::new(),
             remote_image_urls: Vec::new(),
             text_elements: Vec::new(),

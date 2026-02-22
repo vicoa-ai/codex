@@ -1,7 +1,9 @@
-use codex_core::protocol::{FileChange, McpInvocation};
+use codex_core::protocol::FileChange;
+use codex_core::protocol::McpInvocation;
 use codex_protocol::mcp::CallToolResult;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Format patch changes for display in Vicoa dashboard.
 /// Returns (details_markdown, added_lines, removed_lines).
@@ -182,7 +184,7 @@ pub fn format_exec_approval_request(command: &[String], reason: Option<&str>) ->
     let command_str = command.join(" ");
     let reason_str = reason.unwrap_or("Agent wants to execute a command");
     format!(
-        "**Execute command?**\n\n{reason_str}\n\n```bash\n{command_str}\n```\n\n[OPTIONS]\n1. Yes\n2. Always\n3. No, provide feedback\n[/OPTIONS]"
+        "**Execute command?**\n\n{reason_str}\n\n```bash\n{command_str}\n```\n\n[OPTIONS]\n1. Yes, proceed\n2. Yes, and don't ask again\n3. No, and tell Codex what to do differently\n[/OPTIONS]"
     )
 }
 
@@ -218,7 +220,28 @@ pub fn format_patch_approval_request(
         approval_msg.push_str(details);
     }
     approval_msg.push_str(
-        "\n\n**Apply changes?**\n\n[OPTIONS]\n1. Yes\n2. No, provide feedback\n[/OPTIONS]",
+        "\n\n**Apply changes?**\n\n[OPTIONS]\n1. Yes, proceed\n2. No, and tell Codex what to do differently\n[/OPTIONS]",
     );
     approval_msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn exec_approval_request_uses_terminal_style_labels() {
+        let message =
+            format_exec_approval_request(&["git".to_string(), "status".to_string()], None);
+        let expected = "**Execute command?**\n\nAgent wants to execute a command\n\n```bash\ngit status\n```\n\n[OPTIONS]\n1. Yes, proceed\n2. Yes, and don't ask again\n3. No, and tell Codex what to do differently\n[/OPTIONS]";
+        assert_eq!(message, expected);
+    }
+
+    #[test]
+    fn patch_approval_request_uses_terminal_style_labels() {
+        let message = format_patch_approval_request(1, 2, 1, None, None, None);
+        let expected = "**Proposed patch to 1 file (+2 -1)**\n\n**Apply changes?**\n\n[OPTIONS]\n1. Yes, proceed\n2. No, and tell Codex what to do differently\n[/OPTIONS]";
+        assert_eq!(message, expected);
+    }
 }

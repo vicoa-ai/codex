@@ -1,12 +1,14 @@
 use codex_core::vicoa_client::VicoaClient;
 use codex_protocol::config_types::CollaborationModeMask;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
-use tracing::{debug, info};
+use tracing::debug;
+use tracing::info;
 
 /// Thin TUI-side bridge over the core Vicoa client.
 /// - Tracks last agent send handle so we can request input deterministically.
@@ -25,10 +27,7 @@ pub(crate) enum ApprovalKind {
 }
 
 impl VicoaBridge {
-    pub fn new(
-        client: VicoaClient,
-        app_event_tx: AppEventSender,
-    ) -> Self {
+    pub fn new(client: VicoaClient, app_event_tx: AppEventSender) -> Self {
         info!(session_id = %client.session_id(), "VicoaBridge: enabled");
         Self {
             client,
@@ -176,7 +175,7 @@ impl VicoaBridge {
                 }
             }
             // Submit as a normal user turn so latest ChatWidget builds a proper Op::UserTurn.
-            app_event_tx.send(AppEvent::SubmitUserMessageWithMode {
+            app_event_tx.send(AppEvent::SubmitVicoaRemoteMessage {
                 text,
                 collaboration_mode: CollaborationModeMask {
                     name: "Vicoa".to_string(),
@@ -238,11 +237,7 @@ impl VicoaBridge {
                 if let Ok(mut q) = pending.lock() {
                     q.push_back((request_id, ApprovalKind::Exec));
                 }
-                VicoaBridge::start_polling_impl(
-                    client,
-                    app_event_tx,
-                    pending.clone(),
-                );
+                VicoaBridge::start_polling_impl(client, app_event_tx, pending.clone());
             }
         });
     }
@@ -280,11 +275,7 @@ impl VicoaBridge {
                 if let Ok(mut q) = pending.lock() {
                     q.push_back((request_id, ApprovalKind::Patch));
                 }
-                VicoaBridge::start_polling_impl(
-                    client,
-                    app_event_tx,
-                    pending.clone(),
-                );
+                VicoaBridge::start_polling_impl(client, app_event_tx, pending.clone());
             }
         });
     }
@@ -292,13 +283,61 @@ impl VicoaBridge {
 
 fn parse_approval_response(message: &str) -> Option<codex_core::protocol::ReviewDecision> {
     let normalized = message.trim().to_lowercase();
-    if normalized == "yes" {
+    if normalized == "1" || normalized == "yes" || normalized.starts_with("yes, proceed") {
         Some(codex_core::protocol::ReviewDecision::Approved)
-    } else if normalized == "always" {
+    } else if normalized == "2"
+        || normalized == "always"
+        || normalized.starts_with("yes, and don't ask again")
+    {
         Some(codex_core::protocol::ReviewDecision::ApprovedForSession)
-    } else if normalized == "no, provide feedback" || normalized == "no" {
+    } else if normalized == "3"
+        || normalized == "no, provide feedback"
+        || normalized == "no"
+        || normalized.starts_with("no, and tell codex what to do differently")
+    {
         Some(codex_core::protocol::ReviewDecision::Abort)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_approval_response;
+    use codex_core::protocol::ReviewDecision;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn parse_approval_response_supports_terminal_labels() {
+        assert_eq!(
+            parse_approval_response("Yes, proceed (y)"),
+            Some(ReviewDecision::Approved)
+        );
+        assert_eq!(
+            parse_approval_response(
+                "Yes, and don't ask again for commands that start with `git merge --no-ff` (p)"
+            ),
+            Some(ReviewDecision::ApprovedForSession)
+        );
+        assert_eq!(
+            parse_approval_response("No, and tell Codex what to do differently (esc)"),
+            Some(ReviewDecision::Abort)
+        );
+    }
+
+    #[test]
+    fn parse_approval_response_supports_legacy_labels() {
+        assert_eq!(
+            parse_approval_response("yes"),
+            Some(ReviewDecision::Approved)
+        );
+        assert_eq!(
+            parse_approval_response("always"),
+            Some(ReviewDecision::ApprovedForSession)
+        );
+        assert_eq!(
+            parse_approval_response("no, provide feedback"),
+            Some(ReviewDecision::Abort)
+        );
     }
 }

@@ -2474,6 +2474,13 @@ impl App {
                 self.chat_widget
                     .submit_user_message_with_mode(text, collaboration_mode);
             }
+            AppEvent::SubmitVicoaRemoteMessage {
+                text,
+                collaboration_mode,
+            } => {
+                self.chat_widget
+                    .submit_vicoa_remote_message_with_mode(text, collaboration_mode);
+            }
             AppEvent::ManageSkillsClosed => {
                 self.chat_widget.handle_manage_skills_closed();
             }
