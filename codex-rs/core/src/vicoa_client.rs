@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5,23 +6,31 @@ use std::sync::Mutex;
 
 use codex_protocol::error::UnexpectedResponseError;
 use crate::git_diff_tracker::GitDiffTracker;
+use futures::SinkExt;
+use futures::StreamExt;
 use reqwest::Url;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value as JsonValue;
 use tokio::task::JoinHandle;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
-use tracing::trace;
 use tracing::warn;
 
 /// Vicoa API client with minimal surface for Codex integration.
 ///
 /// Responsibilities:
-/// - Send agent messages (track last agent message id)
-/// - Request user input on the last agent message
-/// - Poll for pending user messages (single concurrent poller)
+/// - Send agent messages over REST (track last agent message id)
+/// - Request user input on the last agent message over REST
+/// - Receive live user messages over the session-scoped WebSocket
+///   (`<base>/ws`, `vicoa-ws` + `vicoa-key.<api_key>` subprotocols).
+///   See `start_polling` for the catch-up + dedupe semantics.
 #[derive(Clone)]
 pub struct VicoaClient {
     http: reqwest::Client,
@@ -63,21 +72,16 @@ struct AgentMessageResponse {
     message_id: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct PendingMessagesResponse {
-    messages: Vec<PendingMessage>,
-    status: String, // "ok" | "stale"
-}
-
+/// One catch-up row delivered by `fetch_messages_response` or by an `update`
+/// frame's `payload.body`. Field set mirrors the Python WS client (§2.6).
 #[derive(Debug, Deserialize, Clone)]
-struct PendingMessage {
-    pub content: String,
-    #[allow(dead_code)]
-    pub sender_type: Option<String>,
-    #[allow(dead_code)]
-    pub created_at: Option<String>,
-    #[allow(dead_code)]
-    pub requires_user_input: Option<bool>,
+struct WsMessageBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
 }
 
 impl VicoaClient {
@@ -112,7 +116,7 @@ impl VicoaClient {
         };
         let base_url = std::env::var("VICOA_API_URL")
             .ok()
-            .unwrap_or_else(|| "https://api.vicoa.ai:8443".to_string());
+            .unwrap_or_else(|| "https://agents.vicoa.ai".to_string());
         let session_id = std::env::var("VICOA_SESSION_ID")
             .ok()
             .and_then(|s| uuid::Uuid::parse_str(&s).ok())
@@ -352,137 +356,85 @@ impl VicoaClient {
         Ok(())
     }
 
-    /// Start polling for pending messages. Cancels any existing poller.
+    /// Start listening for user messages over the session-scoped WebSocket.
+    /// Cancels any existing listener.
     ///
-    /// - `on_message` is invoked for each message received in a poll cycle.
-    /// - After delivering messages from a single response, the poller exits.
+    /// Mirrors `vicoa.session_ws_client.SessionMessagesWsClient` (Python):
+    /// - Connects to `<base_url scheme-swapped>/ws` with `vicoa-ws` +
+    ///   `vicoa-key.<api_key>` subprotocols.
+    /// - Sends `hello {scope: "session-scoped", instance_id}` on connect,
+    ///   then `fetch_messages_request` to catch up after any disconnect.
+    /// - Live `update` frames with `body.t = "new-message"` are buffered
+    ///   until catch-up completes, then deduped against catch-up rows by
+    ///   message id (§2.6).
+    /// - Replies to server `ping` with `pong`; on `resync_required` drops
+    ///   the watermark and re-fetches the tail.
+    /// - Reconnects with full-jitter backoff (§2.10) until cancelled.
+    ///
+    /// `on_message` is invoked for each delivered user message content
+    /// string. Unlike the prior long-poll, the listener does **not** exit
+    /// after one delivery; it stays connected for the session.
     pub fn start_polling<F>(&self, mut on_message: F)
     where
         F: FnMut(String) + Send + 'static,
     {
-        // Cancel any existing poller.
+        // Cancel any existing listener.
         self.cancel_polling();
-        info!("Vicoa polling: start");
+        let ws_url = derive_ws_url(&self.base_url);
+        info!(ws_url = %ws_url, "Vicoa WS: start");
         self.append_log(&format!(
-            "--- STARTING POLLING FOR USER RESPONSE ---\nTime: {}\nURL: {}\nTimeout: 24 hours (5-second intervals)\n\n",
+            "--- STARTING WS LISTENER FOR USER MESSAGES ---\nTime: {}\nURL: {}\n\n",
             chrono::Utc::now().to_rfc3339(),
-            {
-                let last_read = self
-                    .last_agent_message_id
-                    .lock()
-                    .ok()
-                    .and_then(|o| o.clone())
-                    .unwrap_or_else(|| "<none>".to_string());
-                format!(
-                    "{}/api/v1/messages/pending?agent_instance_id={}&last_read_message_id={}",
-                    self.base_url, self.session_id, last_read
-                )
-            }
+            ws_url,
         ));
 
         let cancel = CancellationToken::new();
         let cancel_child = cancel.child_token();
-        let (base_url, api_key, session_id) =
-            (self.base_url.clone(), self.api_key.clone(), self.session_id);
+        let api_key = self.api_key.clone();
+        let session_id = self.session_id;
         let wrapper_log_path = self.wrapper_log.clone();
 
-        // Use the last known agent message id as last_read_message_id.
-        let last_read = self
-            .last_agent_message_id
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-
-        let http = self.http.clone();
-
         let handle = tokio::spawn(async move {
-            let poll_interval_secs = 5u64;
-            let timeout_secs = 24 * 60 * 60u64; // 24h
-            let start = std::time::Instant::now();
-            let last_id = last_read;
-
+            // Reconnect loop with full-jitter backoff. Carry the watermark
+            // (last delivered `created_at`) and the seen-id set across
+            // reconnects so the overlap from the safety-window re-fetch is
+            // dropped instead of re-delivered (§2.6).
+            let mut attempt: u32 = 0;
+            let mut watermark: Option<String> = None;
+            let mut seen_ids: HashSet<String> = HashSet::new();
             loop {
                 if cancel_child.is_cancelled() {
-                    info!("Vicoa polling: cancelled");
+                    info!("Vicoa WS: cancelled");
                     break;
                 }
-
-                if start.elapsed().as_secs() > timeout_secs {
-                    info!("Vicoa polling: timeout reached (24h) ending");
+                match connect_and_serve(
+                    &ws_url,
+                    &api_key,
+                    session_id,
+                    &mut watermark,
+                    &mut seen_ids,
+                    &cancel_child,
+                    &mut on_message,
+                    &wrapper_log_path,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        // Normal close (e.g., server-initiated): reconnect.
+                        attempt = 0;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Vicoa WS: connection lost; reconnecting");
+                    }
+                }
+                if cancel_child.is_cancelled() {
                     break;
                 }
-
-                // Build request
-                #[allow(clippy::expect_used)]
-                let url = Url::parse(&base_url)
-                    .and_then(|u| u.join("/api/v1/messages/pending"))
-                    .expect("valid pending URL");
-                let mut req = http
-                    .get(url.clone())
-                    .bearer_auth(&api_key)
-                    .query(&[("agent_instance_id", session_id.to_string())]);
-                if let Some(ref id) = last_id {
-                    req = req.query(&[("last_read_message_id", id.clone())]);
-                }
-                trace!(url = %url, last_read = ?last_id, "Vicoa polling: GET pending");
-                match req.send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        let status = resp.status();
-                        debug!(status = %status, "Vicoa polling: response status");
-                        let Ok(pending) = resp.json::<PendingMessagesResponse>().await else {
-                            // Malformed JSON, wait and retry
-                            warn!("Vicoa polling: invalid JSON response; retrying");
-                            tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs))
-                                .await;
-                            continue;
-                        };
-
-                        if pending.status == "stale" {
-                            // Another reader consumed messages; stop.
-                            info!("Vicoa polling: stale status; exiting");
-                            break;
-                        }
-                        // Write a per-poll summary for visibility.
-                        let _ = (|| {
-                            let mut f = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&wrapper_log_path)?;
-                            writeln!(
-                                f,
-                                "Poll: Status: {} OK, Messages: {}",
-                                status.as_u16(),
-                                pending.messages.len()
-                            )?;
-                            f.flush()?;
-                            Ok::<(), std::io::Error>(())
-                        })();
-
-                        if !pending.messages.is_empty() {
-                            // Deliver messages and exit after this cycle.
-                            info!(
-                                count = pending.messages.len(),
-                                "Vicoa polling: messages received"
-                            );
-                            for m in pending.messages {
-                                on_message(m.content);
-                            }
-                            info!("Vicoa polling: delivered messages; exiting");
-                            break;
-                        }
-                    }
-                    Ok(resp) => {
-                        let status = resp.status();
-                        warn!(status = %status, "Vicoa polling: non-success status; retrying");
-                    }
-                    Err(_) => {
-                        warn!("Vicoa polling: network error; retrying");
-                    }
-                }
-
+                let delay = full_jitter_delay(attempt);
+                attempt = attempt.saturating_add(1);
                 tokio::select! {
                     _ = cancel_child.cancelled() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
             }
         });
@@ -493,15 +445,15 @@ impl VicoaClient {
         }
     }
 
-    /// Cancel any active polling task.
+    /// Cancel the active WS listener.
     pub fn cancel_polling(&self) {
         if let Ok(mut state) = self.poller.lock() {
             if let Some(token) = state.cancel.take() {
-                info!("Vicoa polling: cancel requested");
+                info!("Vicoa WS: cancel requested");
                 token.cancel();
             }
             if let Some(handle) = state.handle.take() {
-                // Detach; task will observe cancellation token and exit.
+                // Detach; task observes cancellation token and exits.
                 std::mem::drop(handle);
             }
         }
@@ -528,5 +480,302 @@ impl VicoaClient {
             let _ = f.write_all(text.as_bytes());
             let _ = f.flush();
         }
+    }
+}
+
+/// Derive the WebSocket URL for live user messages from the REST base URL.
+///
+/// Same rule as `vicoa.utils.derive_ws_url` in the Python SDK so one
+/// derivation covers production (`https://agents.vicoa.ai` →
+/// `wss://agents.vicoa.ai/ws`), the legacy port-8443 host
+/// (`https://api.vicoa.ai:8443` → `wss://api.vicoa.ai:8443/ws`), and local
+/// dev (`http://localhost:8080` → `ws://localhost:8080/ws`). If callers need
+/// to point the WS transport elsewhere, set `VICOA_WS_URL`.
+fn derive_ws_url(base_url: &str) -> String {
+    if let Some(rest) = base_url.strip_prefix("https://") {
+        return format!("wss://{}/ws", rest.trim_end_matches('/'));
+    }
+    if let Some(rest) = base_url.strip_prefix("http://") {
+        return format!("ws://{}/ws", rest.trim_end_matches('/'));
+    }
+    // Unknown scheme: assume caller already supplied a ws(s):// URL.
+    base_url.to_string()
+}
+
+/// Full-jitter backoff for reconnects (§2.10 of the WS migration spec).
+///
+/// `random(0, min(cap, base * 2**attempt))` applied from attempt 0 so even
+/// the first reconnect is jittered and a mass-disconnect herd spreads out.
+/// Mirrors `vicoa.spawn_ws_client.full_jitter_delay`.
+fn full_jitter_delay(attempt: u32) -> std::time::Duration {
+    use rand::Rng;
+    const BASE_SECS: f64 = 1.0;
+    const CAP_SECS: f64 = 30.0;
+    // Clamp the shift before the multiply: `1.0 * 2f64.powi(huge)` would
+    // overflow to inf; clamping to 30 means at most ~1.07e9 which is far
+    // past any sensible cap.
+    let shift = std::cmp::min(attempt, 30);
+    let upper = (BASE_SECS * (1u64 << shift) as f64).min(CAP_SECS);
+    let secs = rand::rng().random_range(0.0..upper);
+    std::time::Duration::from_secs_f64(secs)
+}
+
+/// One connect → serve cycle for the session-scoped WebSocket. Returns when
+/// the server closes the socket cleanly; returns `Err` on any I/O / protocol
+/// failure so the outer loop can backoff and reconnect.
+async fn connect_and_serve<F>(
+    ws_url: &str,
+    api_key: &str,
+    session_id: uuid::Uuid,
+    watermark: &mut Option<String>,
+    seen_ids: &mut HashSet<String>,
+    cancel: &CancellationToken,
+    on_message: &mut F,
+    wrapper_log_path: &PathBuf,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    F: FnMut(String) + Send + 'static,
+{
+    // Build a request with the two-subprotocol auth scheme: `vicoa-ws` is
+    // the protocol marker, `vicoa-key.<api_key>` carries the credential.
+    // Server selects one and echoes it in the handshake response.
+    let mut req = ws_url.into_client_request()?;
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        HeaderValue::from_str(&format!("vicoa-ws, vicoa-key.{api_key}"))?,
+    );
+
+    let (mut ws, _resp) = connect_async(req).await?;
+    debug!("Vicoa WS: handshake complete");
+
+    // Hello — identifies this connection as session-scoped (the Python
+    // CLI-wrapper scope) and pins it to this session's instance_id.
+    let hello = serde_json::json!({
+        "type": "hello",
+        "scope": "session-scoped",
+        "instance_id": session_id.to_string(),
+    });
+    ws.send(WsMessage::Text(hello.to_string().into())).await?;
+
+    // Server replies with `server_info` once accepted. An empty / closed
+    // first frame means the connection was rejected — close and reconnect.
+    let server_info = match ws.next().await {
+        Some(Ok(frame)) => frame,
+        Some(Err(err)) => return Err(Box::new(err)),
+        None => return Ok(()),
+    };
+    if matches!(server_info, WsMessage::Close(_)) {
+        return Ok(());
+    }
+
+    // Catch-up: ask for any messages missed while disconnected, using the
+    // last delivered `created_at` as the cursor. Live updates that arrive
+    // before the response are buffered until the catch-up rows are
+    // delivered (CatchUpBuffer below).
+    let mut buffer = CatchUpBuffer::new();
+    send_fetch_request(&mut ws, session_id, watermark.as_deref()).await?;
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                debug!("Vicoa WS: cancel observed; closing socket");
+                let _ = ws.close(None).await;
+                return Ok(());
+            }
+            frame = ws.next() => match frame {
+                None => return Ok(()),
+                Some(Err(err)) => return Err(Box::new(err)),
+                Some(Ok(WsMessage::Close(_))) => return Ok(()),
+                Some(Ok(WsMessage::Ping(payload))) => {
+                    // tungstenite normally autoreplies; send an explicit
+                    // pong as well for the application-level ping/pong
+                    // contract the server uses (§2.5).
+                    let _ = ws.send(WsMessage::Pong(payload)).await;
+                }
+                Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Frame(_))) => {}
+                Some(Ok(WsMessage::Binary(_))) => {
+                    // Server is JSON-text-only; ignore stray binary frames.
+                }
+                Some(Ok(WsMessage::Text(text))) => {
+                    let frame_value: JsonValue = match serde_json::from_str(&text) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(error = %err, "Vicoa WS: invalid JSON frame; ignoring");
+                            continue;
+                        }
+                    };
+                    let frame_type = frame_value.get("type").and_then(|v| v.as_str());
+                    match frame_type {
+                        Some("ping") => {
+                            let _ = ws
+                                .send(WsMessage::Text(
+                                    serde_json::json!({"type": "pong"}).to_string().into(),
+                                ))
+                                .await;
+                        }
+                        Some("fetch_messages_response") => {
+                            let rows = frame_value
+                                .get("rows")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            let bodies: Vec<WsMessageBody> = rows
+                                .into_iter()
+                                .filter_map(|row| serde_json::from_value(row).ok())
+                                .collect();
+                            for body in buffer.complete_fetch(bodies, seen_ids) {
+                                deliver(body, watermark, on_message, wrapper_log_path);
+                            }
+                        }
+                        Some("resync_required") => {
+                            // The cursor is unservable — drop it and re-ask
+                            // for the tail.
+                            *watermark = None;
+                            buffer.begin_catch_up();
+                            send_fetch_request(&mut ws, session_id, None).await?;
+                        }
+                        Some("update") => {
+                            let body_value = frame_value
+                                .get("payload")
+                                .and_then(|p| p.get("body"))
+                                .cloned()
+                                .unwrap_or(JsonValue::Null);
+                            let kind = body_value
+                                .get("t")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            if kind == "new-message" {
+                                let Ok(body) =
+                                    serde_json::from_value::<WsMessageBody>(body_value)
+                                else {
+                                    continue;
+                                };
+                                for body in buffer.buffer_live(body, seen_ids) {
+                                    deliver(body, watermark, on_message, wrapper_log_path);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn send_fetch_request<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    session_id: uuid::Uuid,
+    watermark: Option<&str>,
+) -> Result<(), tokio_tungstenite::tungstenite::Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let after: JsonValue = match watermark {
+        Some(created_at) => serde_json::json!({"created_at": created_at}),
+        None => JsonValue::Null,
+    };
+    let frame = serde_json::json!({
+        "type": "fetch_messages_request",
+        "request_id": "catch-up",
+        "instance_id": session_id.to_string(),
+        "after": after,
+    });
+    ws.send(WsMessage::Text(frame.to_string().into())).await
+}
+
+/// Hands a delivered body off to the consumer and bumps the watermark.
+fn deliver<F>(
+    body: WsMessageBody,
+    watermark: &mut Option<String>,
+    on_message: &mut F,
+    wrapper_log_path: &PathBuf,
+) where
+    F: FnMut(String) + Send + 'static,
+{
+    if let Some(created_at) = body.created_at.as_deref() {
+        match watermark.as_deref() {
+            Some(current) if created_at <= current => {}
+            _ => *watermark = Some(created_at.to_string()),
+        }
+    }
+    let content = body.content.unwrap_or_default();
+    let _ = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(wrapper_log_path)?;
+        writeln!(f, "WS delivered: content_len={}", content.len())?;
+        f.flush()?;
+        Ok::<(), std::io::Error>(())
+    })();
+    on_message(content);
+}
+
+/// Mirror of Python `CatchUpBuffer` (§2.6): holds live `new-message`
+/// bodies until the catch-up `fetch_messages_response` is delivered, then
+/// dedupes the merged stream by message id (first-write-wins).
+///
+/// `seen_ids` lives outside the buffer so the dedupe set survives reconnects
+/// — the reconnect re-fetch's safety-window overlap should not be
+/// re-delivered.
+struct CatchUpBuffer {
+    buffered: Vec<WsMessageBody>,
+    fetch_complete: bool,
+}
+
+impl CatchUpBuffer {
+    fn new() -> Self {
+        Self {
+            buffered: Vec::new(),
+            fetch_complete: false,
+        }
+    }
+
+    /// Reset per-connection state at the start of each (re)connect.
+    fn begin_catch_up(&mut self) {
+        self.buffered.clear();
+        self.fetch_complete = false;
+    }
+
+    fn buffer_live(
+        &mut self,
+        body: WsMessageBody,
+        seen_ids: &mut HashSet<String>,
+    ) -> Vec<WsMessageBody> {
+        if self.fetch_complete {
+            return Self::dedupe(vec![body], seen_ids);
+        }
+        self.buffered.push(body);
+        Vec::new()
+    }
+
+    fn complete_fetch(
+        &mut self,
+        rows: Vec<WsMessageBody>,
+        seen_ids: &mut HashSet<String>,
+    ) -> Vec<WsMessageBody> {
+        let mut merged = rows;
+        merged.append(&mut self.buffered);
+        self.fetch_complete = true;
+        Self::dedupe(merged, seen_ids)
+    }
+
+    fn dedupe(
+        bodies: Vec<WsMessageBody>,
+        seen_ids: &mut HashSet<String>,
+    ) -> Vec<WsMessageBody> {
+        let mut fresh = Vec::with_capacity(bodies.len());
+        for body in bodies {
+            match body.id.as_deref() {
+                Some(id) => {
+                    if seen_ids.insert(id.to_string()) {
+                        fresh.push(body);
+                    }
+                }
+                None => fresh.push(body),
+            }
+        }
+        fresh
     }
 }

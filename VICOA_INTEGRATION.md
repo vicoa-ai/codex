@@ -53,28 +53,46 @@ Rust Components (paths)
       - MCP begin/end → non-approval tool call notes
       - Approval requests → VicoaBridge (and local modal)
 
-HTTP Endpoints (client)
+HTTP Endpoints (client → server, REST)
 
 - `POST /api/v1/messages/agent`
   - Body fields used: `agent_instance_id`, `content`, `requires_user_input`, optional `git_diff`, and `agent_type = "codex"`
 - `PATCH /api/v1/messages/{id}/request-input`
   - Request input on the last message (deterministically gated by last-agent-message-id)
-- `GET /api/v1/messages/pending?agent_instance_id=...&last_read_message_id=...`
-  - Polls for pending messages (single poller); stops after delivering messages or on cancellation/timeout/stale
 - `POST /api/v1/sessions/end`
   - Best-effort on shutdown for clean session ends
 
-Polling & Input Lifecycle
+WebSocket (server → client, live user messages)
+
+- URL: `<base>/ws` derived from `VICOA_API_URL` (scheme swap + `/ws`
+  path). Default: `wss://agents.vicoa.ai/ws`. Override with `VICOA_WS_URL`.
+- Subprotocols: `vicoa-ws, vicoa-key.<api_key>`.
+- Hello frame: `{type: "hello", scope: "session-scoped", instance_id: <uuid>}`.
+- Server replies with `server_info`; client then sends
+  `fetch_messages_request` with the current `created_at` watermark to catch
+  up on any messages missed while disconnected.
+- Live frames: `update` with `body.t = "new-message"` is buffered until
+  the catch-up response arrives, then deduped against catch-up rows by id
+  (first-write-wins, mirroring `vicoa.session_ws_client.CatchUpBuffer`).
+- `resync_required` drops the watermark and re-fetches the tail.
+- Server-sent `ping` is answered with `pong` (application-level keepalive).
+- Reconnect: full-jitter backoff, capped at 30 s. The watermark + seen-id
+  set persist across reconnects so the safety-window overlap is not
+  re-delivered.
+
+Listener Lifecycle
 
 - Sending an agent message (requires_user_input=false):
   - Records the returned message id for future request-input calls
   - Does not automatically request input unless it’s a “task complete” case handled by TUI
 - When a task completes (or CTRL-C indicates an interrupt):
   - Request user input for the last agent message
-  - Start a single polling loop; remote user messages are:
+  - Start the WS listener; remote user messages are:
     - Inserted into TUI history (as if typed)
     - Forwarded to Codex agent as `Op::UserInput`
-- Cancelling polling: any local user input cancels the active poller
+  - Listener stays connected for the session (no per-delivery teardown)
+- Cancelling: any local user input cancels the active WS listener and
+  closes the socket; the next task-complete starts a fresh one.
 
 Approvals (dual source)
 
