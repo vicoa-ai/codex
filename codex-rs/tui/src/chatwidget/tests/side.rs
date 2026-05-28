@@ -327,6 +327,7 @@ async fn slash_side_requests_forked_side_question_while_task_running() {
                     remote_image_urls: Vec::new(),
                     text_elements: Vec::new(),
                     mention_bindings: Vec::new(),
+            mirror_to_vicoa: true,
                 }
     );
     assert!(
@@ -373,6 +374,7 @@ async fn slash_btw_requests_forked_side_question_while_task_running() {
                     remote_image_urls: Vec::new(),
                     text_elements: Vec::new(),
                     mention_bindings: Vec::new(),
+            mirror_to_vicoa: true,
                 }
     );
     assert!(

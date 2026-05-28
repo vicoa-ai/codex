@@ -35,6 +35,16 @@ pub(crate) struct UserMessage {
     pub(super) remote_image_urls: Vec<String>,
     pub(super) text_elements: Vec<TextElement>,
     pub(super) mention_bindings: Vec<MentionBinding>,
+    /// When true (every locally-typed message), the Vicoa bridge mirrors
+    /// the message to the dashboard and cancels any active WS listener.
+    /// Set to false ONLY for messages that originated from Vicoa itself —
+    /// otherwise we'd echo every remote message back to the dashboard the
+    /// instant Codex consumes it.
+    ///
+    /// The flag must travel with the message because the plan-mode queue
+    /// can defer the actual submission past the point where the source
+    /// (local vs Vicoa) is still in scope.
+    pub(super) mirror_to_vicoa: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +151,7 @@ impl From<String> for UserMessage {
             // Plain text conversion has no UI element ranges.
             text_elements: Vec::new(),
             mention_bindings: Vec::new(),
+            mirror_to_vicoa: true,
         }
     }
 }
@@ -154,6 +165,7 @@ impl From<&str> for UserMessage {
             // Plain text conversion has no UI element ranges.
             text_elements: Vec::new(),
             mention_bindings: Vec::new(),
+            mirror_to_vicoa: true,
         }
     }
 }
@@ -188,6 +200,7 @@ pub(crate) fn create_initial_user_message(
             remote_image_urls: Vec::new(),
             text_elements,
             mention_bindings: Vec::new(),
+            mirror_to_vicoa: true,
         })
     }
 }
@@ -292,6 +305,7 @@ fn remap_placeholders_for_message_and_history_record(
         local_images,
         remote_image_urls,
         mention_bindings,
+        mirror_to_vicoa,
     } = message;
     let (mapping, remapped_images) = build_placeholder_mapping(local_images, next_label);
     let (text, text_elements) = remap_placeholders_in_text(text, text_elements, &mapping);
@@ -314,6 +328,7 @@ fn remap_placeholders_for_message_and_history_record(
             remote_image_urls,
             text_elements,
             mention_bindings,
+            mirror_to_vicoa,
         },
         history_record,
     )
@@ -369,6 +384,10 @@ fn merge_remapped_user_messages(messages: impl IntoIterator<Item = UserMessage>)
         local_images: Vec::new(),
         remote_image_urls: Vec::new(),
         mention_bindings: Vec::new(),
+        // Merged drafts are produced from local composer state (interrupt
+        // recovery, paste merge); they should mirror unless any source was
+        // a remote Vicoa message — AND-fold across the inputs.
+        mirror_to_vicoa: true,
     };
 
     for (idx, message) in messages.into_iter().enumerate() {
@@ -381,6 +400,7 @@ fn merge_remapped_user_messages(messages: impl IntoIterator<Item = UserMessage>)
             local_images,
             remote_image_urls,
             mention_bindings,
+            mirror_to_vicoa,
         } = message;
         append_text_with_rebased_elements(
             &mut combined.text,
@@ -391,6 +411,7 @@ fn merge_remapped_user_messages(messages: impl IntoIterator<Item = UserMessage>)
         combined.local_images.extend(local_images);
         combined.remote_image_urls.extend(remote_image_urls);
         combined.mention_bindings.extend(mention_bindings);
+        combined.mirror_to_vicoa = combined.mirror_to_vicoa && mirror_to_vicoa;
     }
 
     combined

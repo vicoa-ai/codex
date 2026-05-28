@@ -567,6 +567,8 @@ impl ChatWidget {
             remote_image_urls,
             text_elements,
             mention_bindings,
+            // Slash-command submissions are user-initiated.
+            mirror_to_vicoa: true,
         }
     }
 
@@ -727,6 +729,7 @@ impl ChatWidget {
                                 remote_image_urls: Vec::new(),
                                 text_elements: Vec::new(),
                                 mention_bindings: Vec::new(),
+                                mirror_to_vicoa: true,
                             },
                             QueuedInputAction::ParseSlash,
                         );
@@ -805,6 +808,7 @@ impl ChatWidget {
             remote_image_urls,
             text_elements,
             mention_bindings,
+            mirror_to_vicoa,
         } = user_message;
         let Some((name, rest, rest_offset)) = parse_slash_name(&text) else {
             self.submit_user_message(UserMessage {
@@ -813,6 +817,7 @@ impl ChatWidget {
                 remote_image_urls,
                 text_elements,
                 mention_bindings,
+                mirror_to_vicoa,
             });
             return QueueDrain::Stop;
         };
@@ -824,6 +829,7 @@ impl ChatWidget {
                 remote_image_urls,
                 text_elements,
                 mention_bindings,
+                mirror_to_vicoa,
             });
             return QueueDrain::Stop;
         }
@@ -861,6 +867,7 @@ impl ChatWidget {
                 remote_image_urls,
                 text_elements,
                 mention_bindings,
+                mirror_to_vicoa,
             });
             return QueueDrain::Stop;
         }
@@ -871,6 +878,7 @@ impl ChatWidget {
                 remote_image_urls,
                 text_elements,
                 mention_bindings,
+                mirror_to_vicoa,
             });
             return QueueDrain::Stop;
         };

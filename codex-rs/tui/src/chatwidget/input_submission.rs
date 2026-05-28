@@ -18,6 +18,8 @@ impl ChatWidget {
             remote_image_urls,
             text_elements,
             mention_bindings: self.bottom_pane.take_recent_submission_mention_bindings(),
+            // Composer submissions are always locally typed.
+            mirror_to_vicoa: true,
         }
     }
 
@@ -127,6 +129,7 @@ impl ChatWidget {
                 local_images,
                 mention_bindings,
                 remote_image_urls,
+                mirror_to_vicoa: _,
             } = user_message_for_restore(user_message, &history_record);
             self.restore_blocked_image_submission(
                 text,
@@ -137,12 +140,26 @@ impl ChatWidget {
             );
             return (false, None);
         }
+        // Mirror the locally-submitted text to Vicoa and cancel any active WS
+        // listener. This is the chokepoint: composer-enter, queue-drain,
+        // slash-command, plan-mode submissions, etc. all reach here. Remote
+        // messages from `submit_vicoa_remote_message_with_mode` set
+        // `mirror_to_vicoa = false` on their UserMessage so they skip the
+        // mirror (otherwise we'd echo every remote message back).
+        if user_message.mirror_to_vicoa
+            && !user_message.text.is_empty()
+            && let Some(vicoa) = self.vicoa.as_ref()
+        {
+            vicoa.cancel_polling();
+            vicoa.on_local_user_message(user_message.text.clone());
+        }
         let UserMessage {
             text,
             local_images,
             remote_image_urls,
             text_elements,
             mention_bindings,
+            mirror_to_vicoa,
         } = user_message;
 
         let render_in_history = !self.turn_lifecycle.agent_turn_running;
@@ -300,6 +317,7 @@ impl ChatWidget {
                     remote_image_urls,
                     text_elements,
                     mention_bindings,
+                    mirror_to_vicoa,
                 },
                 &history_record,
             ));
@@ -322,6 +340,7 @@ impl ChatWidget {
                 remote_image_urls: remote_image_urls.clone(),
                 text_elements: text_elements.clone(),
                 mention_bindings: mention_bindings.clone(),
+                mirror_to_vicoa,
             },
             history_record: history_record.clone(),
             compare_key: Self::pending_steer_compare_key_from_items(&items),
@@ -393,6 +412,7 @@ impl ChatWidget {
                     remote_image_urls,
                     text_elements,
                     mention_bindings,
+                    mirror_to_vicoa,
                 },
                 &history_record,
             )

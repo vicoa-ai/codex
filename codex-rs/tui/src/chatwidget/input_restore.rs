@@ -162,6 +162,8 @@ impl ChatWidget {
             local_images: composer.local_images,
             remote_image_urls: composer.remote_image_urls,
             mention_bindings: composer.mention_bindings,
+            // Composer-restored drafts are always locally typed.
+            mirror_to_vicoa: true,
         };
 
         let rejected_messages = self
@@ -228,6 +230,7 @@ impl ChatWidget {
             remote_image_urls,
             text_elements,
             mention_bindings,
+            mirror_to_vicoa: _,
         } = user_message;
         let local_image_paths = local_images.into_iter().map(|img| img.path).collect();
         self.set_remote_image_urls(remote_image_urls);

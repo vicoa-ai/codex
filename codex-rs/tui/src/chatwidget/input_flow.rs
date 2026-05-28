@@ -164,9 +164,9 @@ impl ChatWidget {
     ///
     /// Equivalent to a user message for Codex purposes, but it must NOT be
     /// mirrored back to Vicoa (avoids the echo loop where every remote
-    /// message would become an outbound user-message create). The two entry
-    /// points share `submit_user_message_with_mode_inner`; only the local
-    /// path runs the Vicoa cancel + mirror.
+    /// message would become an outbound user-message create). The
+    /// no-mirror flag travels on the UserMessage so it survives the
+    /// plan-mode queue.
     pub(crate) fn submit_vicoa_remote_message_with_mode(
         &mut self,
         text: String,
@@ -202,16 +202,6 @@ impl ChatWidget {
             );
             return;
         }
-        // Local typing cancels any active WS listener — the user has taken
-        // the turn back, so we don't want a remote message racing in — and
-        // mirrors what they typed to the Vicoa transcript so the dashboard
-        // and TUI stay in sync.
-        if !from_vicoa && !text.is_empty()
-            && let Some(vicoa) = self.vicoa.as_ref()
-        {
-            vicoa.cancel_polling();
-            vicoa.on_local_user_message(text.clone());
-        }
         self.set_collaboration_mask_from_user_action(collaboration_mode);
         let should_queue = self.is_plan_streaming_in_tui();
         let user_message = UserMessage {
@@ -220,6 +210,12 @@ impl ChatWidget {
             remote_image_urls: Vec::new(),
             text_elements: Vec::new(),
             mention_bindings: Vec::new(),
+            // The Vicoa cancel + mirror happens in
+            // submit_user_message_with_history_and_shell_escape_policy
+            // (input_submission.rs) — the chokepoint every local path
+            // funnels through. Remote messages opt out here so the mirror
+            // is skipped after the queue drain.
+            mirror_to_vicoa: !from_vicoa,
         };
         if should_queue {
             self.queue_user_message(user_message);

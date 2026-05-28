@@ -40,6 +40,7 @@ async fn interrupted_turn_restores_queued_messages_with_images_and_elements() {
             remote_image_urls: Vec::new(),
             text_elements: first_elements,
             mention_bindings: Vec::new(),
+            mirror_to_vicoa: true,
         }
         .into(),
     );
@@ -53,6 +54,7 @@ async fn interrupted_turn_restores_queued_messages_with_images_and_elements() {
             remote_image_urls: Vec::new(),
             text_elements: second_elements,
             mention_bindings: Vec::new(),
+            mirror_to_vicoa: true,
         }
         .into(),
     );
@@ -577,6 +579,7 @@ async fn item_completed_pops_pending_steer_with_local_image_and_text_elements() 
         remote_image_urls: Vec::new(),
         text_elements,
         mention_bindings: Vec::new(),
+        mirror_to_vicoa: true,
     });
 
     match next_submit_op(&mut op_rx) {
