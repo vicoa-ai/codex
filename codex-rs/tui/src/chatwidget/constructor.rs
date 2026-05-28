@@ -90,6 +90,7 @@ impl ChatWidget {
             frame_requester.clone(),
             app_event_tx.clone(),
         );
+        let vicoa = crate::vicoa_integration::VicoaBridge::from_env(app_event_tx.clone());
         let mut widget = Self {
             app_event_tx: app_event_tx.clone(),
             frame_requester: frame_requester.clone(),
@@ -219,6 +220,7 @@ impl ChatWidget {
             realtime_conversation: RealtimeConversationUiState::default(),
             last_rendered_user_message_display: None,
             last_non_retry_error: None,
+            vicoa,
         };
 
         widget.prefetch_rate_limits();

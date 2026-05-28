@@ -231,6 +231,11 @@ pub(crate) enum AppEvent {
     /// bubbling channels through layers of widgets.
     CodexOp(AppCommand),
 
+    /// Resolve an active approval modal using an external decision source.
+    ResolveApproval {
+        decision: codex_protocol::protocol::ReviewDecision,
+    },
+
     /// Approve one retry of a recent auto-review denial selected in the TUI.
     ApproveRecentAutoReviewDenial {
         thread_id: ThreadId,
@@ -894,6 +899,15 @@ pub(crate) enum AppEvent {
 
     /// Submit a user message with an explicit collaboration mask.
     SubmitUserMessageWithMode {
+        text: String,
+        collaboration_mode: CollaborationModeMask,
+    },
+
+    /// Submit a user message received from Vicoa remote polling.
+    ///
+    /// This should be treated as user input for Codex, but must not be mirrored
+    /// back to Vicoa to avoid echo loops.
+    SubmitVicoaRemoteMessage {
         text: String,
         collaboration_mode: CollaborationModeMask,
     },

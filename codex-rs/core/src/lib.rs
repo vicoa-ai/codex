@@ -166,10 +166,12 @@ pub use rollout::read_head_for_summary;
 pub use rollout::read_session_meta_line;
 pub use rollout::rollout_date_parts;
 mod function_tool;
+pub mod git_diff_tracker;
 mod state;
 mod tasks;
 mod user_shell_command;
 pub mod util;
+pub mod vicoa_client;
 
 pub use attestation::AttestationContext;
 pub use attestation::AttestationProvider;

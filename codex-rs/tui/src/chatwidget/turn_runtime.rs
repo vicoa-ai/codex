@@ -200,6 +200,9 @@ impl ChatWidget {
                 response: notification_response,
             });
         }
+        if !from_replay && let Some(vicoa) = self.vicoa.as_mut() {
+            vicoa.on_task_complete();
+        }
 
         self.maybe_show_pending_rate_limit_prompt();
     }

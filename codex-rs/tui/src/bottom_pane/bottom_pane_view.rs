@@ -3,6 +3,7 @@ use crate::bottom_pane::ApprovalRequest;
 use crate::bottom_pane::McpServerElicitationFormRequest;
 use crate::render::renderable::Renderable;
 use codex_app_server_protocol::ToolRequestUserInputParams;
+use codex_protocol::protocol::ReviewDecision;
 use crossterm::event::KeyEvent;
 
 use super::CancellationEvent;
@@ -134,5 +135,10 @@ pub(crate) trait BottomPaneView: Renderable {
     /// Return the next time-based redraw this view needs while it is active.
     fn next_frame_delay(&self) -> Option<std::time::Duration> {
         None
+    }
+
+    /// Try to resolve an active approval request from an external source.
+    fn try_external_approval(&mut self, _decision: ReviewDecision) -> bool {
+        false
     }
 }

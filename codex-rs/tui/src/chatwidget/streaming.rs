@@ -288,6 +288,14 @@ impl ChatWidget {
             Some(MessagePhase::Commentary) => true,
         };
         self.maybe_restore_status_indicator_after_stream_idle();
+        if !from_replay
+            && matches!(item.phase, Some(MessagePhase::FinalAnswer) | None)
+            && !message.is_empty()
+            && let Some(vicoa) = self.vicoa.as_mut()
+        {
+            let request_after = !self.turn_lifecycle.agent_turn_running;
+            vicoa.on_agent_message(message, request_after);
+        }
     }
 
     /// Periodic tick for stream commits. In smooth mode this preserves one-line pacing, while

@@ -160,6 +160,20 @@ impl ChatWidget {
         );
     }
 
+    /// Submit a message that was received from Vicoa's remote polling channel.
+    ///
+    /// Equivalent to a user message for Codex purposes, but should not be
+    /// mirrored back to Vicoa (avoids echo loops). Currently treated identically
+    /// to `submit_user_message_with_mode` — the no-echo invariant is enforced in
+    /// the (future) chatwidget Vicoa hook.
+    pub(crate) fn submit_vicoa_remote_message_with_mode(
+        &mut self,
+        text: String,
+        collaboration_mode: CollaborationModeMask,
+    ) {
+        self.submit_user_message_with_mode(text, collaboration_mode);
+    }
+
     pub(crate) fn submit_user_message_with_mode(
         &mut self,
         text: String,

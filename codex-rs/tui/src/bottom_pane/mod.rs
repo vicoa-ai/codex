@@ -722,6 +722,24 @@ impl BottomPane {
         self.request_redraw();
     }
 
+    /// Attempt to resolve the current approval modal externally.
+    pub(crate) fn apply_external_approval(
+        &mut self,
+        decision: codex_protocol::protocol::ReviewDecision,
+    ) -> bool {
+        let mut handled = false;
+        if let Some(mut view) = self.view_stack.pop() {
+            handled = view.try_external_approval(decision);
+            if !view.is_complete() {
+                self.view_stack.push(view);
+            } else {
+                self.on_active_view_complete();
+            }
+            self.request_redraw();
+        }
+        handled
+    }
+
     pub(crate) fn pre_draw_tick(&mut self) {
         self.pre_draw_tick_at(Instant::now());
     }

@@ -73,6 +73,18 @@ pub struct Cli {
 
     #[clap(skip)]
     pub config_overrides: CliConfigOverrides,
+
+    /// Vicoa: API key to enable Vicoa dashboard integration.
+    #[arg(long = "vicoa-api-key")]
+    pub vicoa_api_key: Option<String>,
+
+    /// Vicoa: override API base URL.
+    #[arg(long = "vicoa-api-url")]
+    pub vicoa_api_url: Option<String>,
+
+    /// Vicoa: set session id (UUID). If unset, a new UUID is generated.
+    #[arg(long = "vicoa-session-id")]
+    pub vicoa_session_id: Option<String>,
 }
 
 impl std::ops::Deref for Cli {

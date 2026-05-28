@@ -321,6 +321,11 @@ impl App {
             AppEvent::CodexOp(op) => {
                 self.submit_active_thread_op(app_server, op).await?;
             }
+            AppEvent::ResolveApproval { decision } => {
+                if self.chat_widget.apply_external_approval(decision) {
+                    tui.frame_requester().schedule_frame();
+                }
+            }
             AppEvent::AppendMessageHistoryEntry { thread_id, text } => {
                 self.append_message_history_entry(thread_id, text);
             }
@@ -1847,6 +1852,13 @@ impl App {
             } => {
                 self.chat_widget
                     .submit_user_message_with_mode(text, collaboration_mode);
+            }
+            AppEvent::SubmitVicoaRemoteMessage {
+                text,
+                collaboration_mode,
+            } => {
+                self.chat_widget
+                    .submit_vicoa_remote_message_with_mode(text, collaboration_mode);
             }
             AppEvent::ManageSkillsClosed => {
                 self.chat_widget.handle_manage_skills_closed();

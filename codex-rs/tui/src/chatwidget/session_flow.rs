@@ -147,6 +147,9 @@ impl ChatWidget {
         {
             self.emit_forked_thread_event(forked_from_id, fork_parent_title);
         }
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            vicoa.on_session_start();
+        }
         if !self.suppress_session_configured_redraw {
             self.request_redraw();
         }

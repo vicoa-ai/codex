@@ -708,6 +708,8 @@ pub(crate) struct ChatWidget {
     realtime_conversation: RealtimeConversationUiState,
     last_rendered_user_message_display: Option<UserMessageDisplay>,
     last_non_retry_error: Option<(String, String)>,
+    /// Optional Vicoa bridge (enabled when VICOA_* env vars are present).
+    vicoa: Option<crate::vicoa_integration::VicoaBridge>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -874,6 +876,14 @@ fn token_usage_info_from_app_server(token_usage: ThreadTokenUsage) -> TokenUsage
 }
 
 impl ChatWidget {
+    /// Apply external approval decision (e.g., from Vicoa) to current modal.
+    pub(crate) fn apply_external_approval(
+        &mut self,
+        decision: codex_protocol::protocol::ReviewDecision,
+    ) -> bool {
+        self.bottom_pane.apply_external_approval(decision)
+    }
+
     /// Stores or overwrites the cached nickname and role for a collab agent thread.
     ///
     /// Called by `App::upsert_agent_picker_thread` and `App::replace_chat_widget` to keep the
