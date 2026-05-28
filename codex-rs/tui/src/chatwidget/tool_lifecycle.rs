@@ -7,7 +7,22 @@ use super::*;
 
 impl ChatWidget {
     pub(super) fn on_patch_apply_begin(&mut self, changes: HashMap<PathBuf, FileChange>) {
+        // Mirror a patch summary to Vicoa before we move `changes` into the
+        // history cell. diff_model::FileChange and protocol::FileChange are
+        // structurally identical (Add/Delete/Update with the same fields);
+        // see app_server_approval_conversions::file_update_changes_to_display
+        // for the other direction. The conversion clones, but patches are
+        // rare events so the extra allocation is fine.
+        let vicoa_note = self.vicoa.as_ref().map(|_| {
+            let proto_changes = crate::vicoa_format::diff_model_changes_to_protocol(&changes);
+            crate::vicoa_format::format_patch_note(&proto_changes)
+        });
         self.add_to_history(history_cell::new_patch_event(changes, &self.config.cwd));
+        if let Some(note) = vicoa_note
+            && let Some(vicoa) = self.vicoa.as_ref()
+        {
+            vicoa.send_note(note);
+        }
     }
 
     pub(super) fn on_view_image_tool_call(&mut self, path: AbsolutePathBuf) {
@@ -163,18 +178,34 @@ impl ChatWidget {
         else {
             return;
         };
+        // Build the invocation once and clone for the Vicoa mirror — the
+        // history-cell constructor consumes the struct by value.
+        let invocation = McpInvocation {
+            server,
+            tool,
+            arguments: Some(arguments),
+        };
+        let vicoa_note = self.vicoa.as_ref().map(|_| {
+            let proto = codex_protocol::protocol::McpInvocation {
+                server: invocation.server.clone(),
+                tool: invocation.tool.clone(),
+                arguments: invocation.arguments.clone(),
+            };
+            crate::vicoa_format::format_mcp_begin_note(&proto)
+        });
         self.flush_answer_stream_with_separator();
         self.flush_active_cell();
         self.transcript.active_cell = Some(Box::new(history_cell::new_active_mcp_tool_call(
             id,
-            McpInvocation {
-                server,
-                tool,
-                arguments: Some(arguments),
-            },
+            invocation,
             self.config.animations,
         )));
         self.bump_active_cell_revision();
+        if let Some(note) = vicoa_note
+            && let Some(vicoa) = self.vicoa.as_ref()
+        {
+            vicoa.send_note(note);
+        }
         self.request_redraw();
     }
 
@@ -214,6 +245,19 @@ impl ChatWidget {
             (None, None) => Err("MCP tool call completed without a result".to_string()),
         };
 
+        // Format the Vicoa note up front: cell.complete() consumes both
+        // `result` and `invocation`, so we'd otherwise need a clone after.
+        // Doing it here keeps the dashboard note byte-for-byte aligned with
+        // the local TUI render.
+        let vicoa_note = self.vicoa.as_ref().map(|_| {
+            let proto = codex_protocol::protocol::McpInvocation {
+                server: invocation.server.clone(),
+                tool: invocation.tool.clone(),
+                arguments: invocation.arguments.clone(),
+            };
+            crate::vicoa_format::format_mcp_end_note(&proto, &result, duration)
+        });
+
         let extra_cell = match self
             .transcript
             .active_cell
@@ -234,6 +278,11 @@ impl ChatWidget {
         self.flush_active_cell();
         if let Some(extra) = extra_cell {
             self.add_boxed_history(extra);
+        }
+        if let Some(note) = vicoa_note
+            && let Some(vicoa) = self.vicoa.as_ref()
+        {
+            vicoa.send_note(note);
         }
         // Mark that actual work was done (MCP tool call)
         self.transcript.had_work_activity = true;

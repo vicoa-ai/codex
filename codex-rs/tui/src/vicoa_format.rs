@@ -5,6 +5,38 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+/// Convert the TUI-internal `diff_model::FileChange` map (what
+/// `chatwidget::on_patch_apply_begin` receives) into the protocol-level
+/// `FileChange` map our formatters consume. The two enums are
+/// structurally identical — see
+/// `app_server_approval_conversions::file_update_changes_to_display` for
+/// the inbound direction.
+pub fn diff_model_changes_to_protocol(
+    changes: &HashMap<PathBuf, crate::diff_model::FileChange>,
+) -> HashMap<PathBuf, FileChange> {
+    changes
+        .iter()
+        .map(|(path, change)| {
+            let converted = match change {
+                crate::diff_model::FileChange::Add { content } => FileChange::Add {
+                    content: content.clone(),
+                },
+                crate::diff_model::FileChange::Delete { content } => FileChange::Delete {
+                    content: content.clone(),
+                },
+                crate::diff_model::FileChange::Update {
+                    unified_diff,
+                    move_path,
+                } => FileChange::Update {
+                    unified_diff: unified_diff.clone(),
+                    move_path: move_path.clone(),
+                },
+            };
+            (path.clone(), converted)
+        })
+        .collect()
+}
+
 /// Format patch changes for display in Vicoa dashboard.
 /// Returns (details_markdown, added_lines, removed_lines).
 pub fn format_patch_details(changes: &HashMap<PathBuf, FileChange>) -> (String, usize, usize) {

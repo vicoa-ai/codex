@@ -286,6 +286,14 @@ impl ChatWidget {
             .unwrap_or_else(|_| ev.command.join(" "));
         self.notify(Notification::ExecApprovalRequested { command });
 
+        // Capture fields the Vicoa mirror needs before they're moved into
+        // the ApprovalRequest below. The bridge owns the dual-source race:
+        // whichever decision arrives first (Vicoa or local TUI) resolves
+        // the approval.
+        let vicoa_request_id = ev.effective_approval_id();
+        let vicoa_command = ev.command.clone();
+        let vicoa_reason = ev.reason.clone();
+
         let available_decisions = ev.effective_available_decisions();
         let request = ApprovalRequest::Exec {
             thread_id: self.thread_id.unwrap_or_default(),
@@ -299,6 +307,9 @@ impl ChatWidget {
         };
         self.bottom_pane
             .push_approval_request(request, &self.config.features);
+        if let Some(vicoa) = self.vicoa.as_mut() {
+            vicoa.send_exec_approval_request(vicoa_request_id, vicoa_command, vicoa_reason);
+        }
         self.set_ambient_pet_notification(
             crate::pets::PetNotificationKind::Waiting,
             /*body*/ None,
@@ -308,6 +319,26 @@ impl ChatWidget {
 
     pub(crate) fn handle_apply_patch_approval_now(&mut self, ev: ApplyPatchApprovalRequestEvent) {
         self.flush_answer_stream_with_separator();
+
+        // Capture state for the Vicoa mirror before fields are moved into
+        // the ApprovalRequest. The TUI passes diff_model::FileChange here
+        // (already adapted from FileUpdateChange upstream), so route through
+        // the same conversion the begin-mirror uses.
+        let vicoa_state = self.vicoa.as_ref().map(|_| {
+            let proto_changes =
+                crate::vicoa_format::diff_model_changes_to_protocol(&ev.changes);
+            let (patch_details, added_lines, removed_lines) =
+                crate::vicoa_format::format_patch_details(&proto_changes);
+            (
+                ev.call_id.clone(),
+                proto_changes.len(),
+                added_lines,
+                removed_lines,
+                ev.reason.clone(),
+                ev.grant_root.clone(),
+                patch_details,
+            )
+        });
 
         let request = ApprovalRequest::ApplyPatch {
             thread_id: self.thread_id.unwrap_or_default(),
@@ -319,6 +350,19 @@ impl ChatWidget {
         };
         self.bottom_pane
             .push_approval_request(request, &self.config.features);
+        if let Some((id, file_count, added, removed, reason, grant_root, details)) = vicoa_state
+            && let Some(vicoa) = self.vicoa.as_mut()
+        {
+            vicoa.send_patch_approval_request(
+                id,
+                file_count,
+                added,
+                removed,
+                reason,
+                grant_root,
+                Some(details),
+            );
+        }
         self.set_ambient_pet_notification(
             crate::pets::PetNotificationKind::Waiting,
             /*body*/ None,

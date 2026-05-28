@@ -162,22 +162,32 @@ impl ChatWidget {
 
     /// Submit a message that was received from Vicoa's remote polling channel.
     ///
-    /// Equivalent to a user message for Codex purposes, but should not be
-    /// mirrored back to Vicoa (avoids echo loops). Currently treated identically
-    /// to `submit_user_message_with_mode` — the no-echo invariant is enforced in
-    /// the (future) chatwidget Vicoa hook.
+    /// Equivalent to a user message for Codex purposes, but it must NOT be
+    /// mirrored back to Vicoa (avoids the echo loop where every remote
+    /// message would become an outbound user-message create). The two entry
+    /// points share `submit_user_message_with_mode_inner`; only the local
+    /// path runs the Vicoa cancel + mirror.
     pub(crate) fn submit_vicoa_remote_message_with_mode(
         &mut self,
         text: String,
         collaboration_mode: CollaborationModeMask,
     ) {
-        self.submit_user_message_with_mode(text, collaboration_mode);
+        self.submit_user_message_with_mode_inner(text, collaboration_mode, /*from_vicoa*/ true);
     }
 
     pub(crate) fn submit_user_message_with_mode(
         &mut self,
         text: String,
+        collaboration_mode: CollaborationModeMask,
+    ) {
+        self.submit_user_message_with_mode_inner(text, collaboration_mode, /*from_vicoa*/ false);
+    }
+
+    fn submit_user_message_with_mode_inner(
+        &mut self,
+        text: String,
         mut collaboration_mode: CollaborationModeMask,
+        from_vicoa: bool,
     ) {
         if collaboration_mode.mode == Some(ModeKind::Plan)
             && let Some(effort) = self.config.plan_mode_reasoning_effort
@@ -191,6 +201,16 @@ impl ChatWidget {
                 "Cannot switch collaboration mode while a turn is running.".to_string(),
             );
             return;
+        }
+        // Local typing cancels any active WS listener — the user has taken
+        // the turn back, so we don't want a remote message racing in — and
+        // mirrors what they typed to the Vicoa transcript so the dashboard
+        // and TUI stay in sync.
+        if !from_vicoa && !text.is_empty()
+            && let Some(vicoa) = self.vicoa.as_ref()
+        {
+            vicoa.cancel_polling();
+            vicoa.on_local_user_message(text.clone());
         }
         self.set_collaboration_mask_from_user_action(collaboration_mode);
         let should_queue = self.is_plan_streaming_in_tui();

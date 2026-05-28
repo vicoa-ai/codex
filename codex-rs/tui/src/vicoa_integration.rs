@@ -207,6 +207,11 @@ impl VicoaBridge {
     }
 
     /// On shutdown, end the Vicoa session and return a JoinHandle to await.
+    ///
+    /// Currently the Python launcher (vicoa/agents/codex.py) is what closes
+    /// the session on process exit, so chatwidget never calls this directly.
+    /// Kept public so callers (or a future TUI shutdown hook) can invoke it.
+    #[allow(dead_code)]
     pub fn on_session_end(&self) -> tokio::task::JoinHandle<()> {
         info!("VicoaBridge.on_session_end");
         self.client.append_log("[Bridge] on_session_end\n");

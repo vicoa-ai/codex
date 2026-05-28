@@ -394,6 +394,15 @@ impl ChatWidget {
             }
         };
 
+        // Mirror the exec completion to Vicoa before `output`/`command` are
+        // consumed by the active-cell update below. Suppressed for unified
+        // exec interactions because their output is rendered out-of-band by
+        // the interaction UI, so the regular note would be empty.
+        let vicoa_note = (!is_unified_exec_interaction)
+            .then(|| self.vicoa.as_ref())
+            .flatten()
+            .map(|_| crate::vicoa_format::format_exec_note(&command, &output));
+
         match end_target {
             ExecEndTarget::ActiveTracked => {
                 if let Some(cell) = self
@@ -448,6 +457,11 @@ impl ChatWidget {
                     self.request_redraw();
                 }
             }
+        }
+        if let Some(note) = vicoa_note
+            && let Some(vicoa) = self.vicoa.as_ref()
+        {
+            vicoa.send_note(note);
         }
         // Mark that actual work was done (command executed)
         self.transcript.had_work_activity = true;
