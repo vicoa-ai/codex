@@ -236,6 +236,16 @@ pub(crate) enum AppEvent {
         decision: codex_protocol::protocol::ReviewDecision,
     },
 
+    /// Dismiss a request_user_input modal that was answered externally
+    /// (e.g. via Vicoa dashboard). user_input_answer pops the local
+    /// pending-request entry before the server's resolved-notification
+    /// can come back, so the normal "ServerRequestResolved → dismiss"
+    /// path can't fire and the modal would otherwise stay on screen.
+    /// `call_id` is the request's item_id (see `pop_user_input_request_for_turn`).
+    DismissVicoaUserInput {
+        call_id: String,
+    },
+
     /// Approve one retry of a recent auto-review denial selected in the TUI.
     ApproveRecentAutoReviewDenial {
         thread_id: ThreadId,

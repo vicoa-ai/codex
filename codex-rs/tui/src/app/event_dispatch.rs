@@ -326,6 +326,22 @@ impl App {
                     tui.frame_requester().schedule_frame();
                 }
             }
+            AppEvent::DismissVicoaUserInput { call_id } => {
+                // The user answered via the Vicoa dashboard. Op::UserInputAnswer
+                // (dispatched alongside this event) already popped the pending
+                // request from pending_app_server_requests, so the
+                // ServerRequestResolved-driven dismissal path can't fire.
+                // Route the dismiss synthetic-style: we construct the same
+                // ResolvedAppServerRequest that resolve_notification would
+                // have built and feed it through the existing dismissal
+                // pipeline (bottom_pane → views → advance_queue_or_complete).
+                self.chat_widget.dismiss_app_server_request(
+                    &crate::app::app_server_requests::ResolvedAppServerRequest::UserInput {
+                        call_id,
+                    },
+                );
+                tui.frame_requester().schedule_frame();
+            }
             AppEvent::AppendMessageHistoryEntry { thread_id, text } => {
                 self.append_message_history_entry(thread_id, text);
             }

@@ -34,6 +34,12 @@ pub(crate) enum ApprovalKind {
     Exec,
     Patch,
     UserInput {
+        /// The request's `item_id`, used as `call_id` for the dismissal
+        /// event after we dispatch the answer. The local view's
+        /// `dismiss_resolved_request` matches by `self.request.item_id ==
+        /// *call_id`, so this MUST be the same field as
+        /// `ToolRequestUserInputParams.item_id`.
+        item_id: String,
         /// Snapshot of the questions so the polling callback can map response
         /// text → answers without holding a reference back into chatwidget.
         questions: Vec<ToolRequestUserInputQuestion>,
@@ -227,14 +233,27 @@ impl VicoaBridge {
                         let pending_entry =
                             pending.lock().ok().and_then(|mut q| q.pop_front());
                         match pending_entry {
-                            Some((turn_id, ApprovalKind::UserInput { questions })) => {
+                            Some((
+                                turn_id,
+                                ApprovalKind::UserInput { item_id, questions },
+                            )) => {
                                 let response =
                                     build_structured_user_input_response(&payload, &questions);
                                 log_client.append_log(&format!(
-                                    "[Bridge] control: dispatching user_input_answer (turn_id={turn_id}, answers={})\n",
+                                    "[Bridge] control: dispatching user_input_answer (turn_id={turn_id}, item_id={item_id}, answers={})\n",
                                     response.answers.len(),
                                 ));
+                                // Forward the answer to the agent first…
                                 app_event_tx.user_input_answer(turn_id, response);
+                                // …then dismiss the local modal. The op
+                                // above pops the pending request before
+                                // the server's ServerRequestResolved can
+                                // come back, so the regular dismissal
+                                // path can't fire — DismissVicoaUserInput
+                                // feeds the same ResolvedAppServerRequest
+                                // straight into the dismiss pipeline.
+                                app_event_tx
+                                    .send(AppEvent::DismissVicoaUserInput { call_id: item_id });
                             }
                             Some((id, other_kind)) => {
                                 log_client.append_log(&format!(
@@ -284,16 +303,17 @@ impl VicoaBridge {
                         }
                     }
                 }
-                Some((turn_id, ApprovalKind::UserInput { questions })) => {
-                    // request_user_input answer: build a response keyed by
-                    // question id and dispatch as an Op::UserInputAnswer.
-                    // The id parameter the app server expects is the TURN id
-                    // (see pop_user_input_request_for_turn) — not the item id.
-                    // The app server resolves the pending request → that
-                    // emits ServerRequestResolved → bottom_pane dismisses
-                    // the modal. So we don't have to dismiss it ourselves.
+                Some((turn_id, ApprovalKind::UserInput { item_id, questions })) => {
+                    // request_user_input answer (label-text fallback for
+                    // dashboards that don't emit the structured control
+                    // envelope). Dispatch the answer to the agent, then
+                    // dismiss the local modal — the answer op pops the
+                    // pending entry before the server's resolved
+                    // notification can come back, so the regular dismiss
+                    // path can't fire.
                     let response = build_user_input_response(&text, &questions);
                     app_event_tx.user_input_answer(turn_id, response);
+                    app_event_tx.send(AppEvent::DismissVicoaUserInput { call_id: item_id });
                     return;
                 }
                 None => {
@@ -431,6 +451,7 @@ impl VicoaBridge {
     pub fn send_user_input_request(
         &mut self,
         turn_id: String,
+        item_id: String,
         questions: &[ToolRequestUserInputQuestion],
     ) {
         let prompt = crate::vicoa_format::format_user_input_request(questions);
@@ -451,11 +472,14 @@ impl VicoaBridge {
             {
                 client.set_last_read_message_id(id);
                 client.append_log(&format!(
-                    "Sent user_input request - Turn ID: {turn_id}, Questions: {}\n",
+                    "Sent user_input request - Turn ID: {turn_id}, Item ID: {item_id}, Questions: {}\n",
                     questions.len(),
                 ));
                 if let Ok(mut q) = pending.lock() {
-                    q.push_back((turn_id, ApprovalKind::UserInput { questions }));
+                    q.push_back((
+                        turn_id,
+                        ApprovalKind::UserInput { item_id, questions },
+                    ));
                 }
                 VicoaBridge::start_polling_impl(client, app_event_tx, pending.clone());
             }

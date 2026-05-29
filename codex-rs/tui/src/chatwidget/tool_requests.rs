@@ -468,18 +468,26 @@ impl ChatWidget {
         self.notify(Notification::PlanModePrompt { title });
         // Capture what the Vicoa bridge needs before `ev` is consumed by
         // bottom_pane. The id Op::UserInputAnswer expects is the TURN id —
-        // pop_user_input_request_for_turn keys the lookup off it. The local
-        // view does the same (request.turn_id.clone()). Get this wrong and
-        // the resolution silently fails with "Not available in TUI yet".
+        // pop_user_input_request_for_turn keys the lookup off it. The
+        // local view does the same (request.turn_id.clone()).
+        //
+        // The item_id is what the dismiss-resolved path matches on
+        // (RequestUserInputOverlay.dismiss_resolved_request matches
+        // `self.request.item_id == *call_id`). We carry it through the
+        // pending queue so that after the bridge dispatches the answer it
+        // can also dismiss the local modal — otherwise Op::UserInputAnswer
+        // pops the pending request before the server's resolved-
+        // notification can come back, so the regular dismiss path can't
+        // fire and the modal stays on screen.
         let vicoa_dispatch = self
             .vicoa
             .as_ref()
-            .map(|_| (ev.turn_id.clone(), ev.questions.clone()));
+            .map(|_| (ev.turn_id.clone(), ev.item_id.clone(), ev.questions.clone()));
         self.bottom_pane.push_user_input_request(ev);
-        if let Some((turn_id, questions)) = vicoa_dispatch
+        if let Some((turn_id, item_id, questions)) = vicoa_dispatch
             && let Some(vicoa) = self.vicoa.as_mut()
         {
-            vicoa.send_user_input_request(turn_id, &questions);
+            vicoa.send_user_input_request(turn_id, item_id, &questions);
         }
         self.set_ambient_pet_notification(
             crate::pets::PetNotificationKind::Waiting,
