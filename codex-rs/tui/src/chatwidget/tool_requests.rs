@@ -289,10 +289,15 @@ impl ChatWidget {
         // Capture fields the Vicoa mirror needs before they're moved into
         // the ApprovalRequest below. The bridge owns the dual-source race:
         // whichever decision arrives first (Vicoa or local TUI) resolves
-        // the approval.
+        // the approval. We pass through the same data exec_options
+        // consults so the dashboard prompt reproduces the TUI labels
+        // exactly (network/permissions/execpolicy variants included).
         let vicoa_request_id = ev.effective_approval_id();
         let vicoa_command = ev.command.clone();
         let vicoa_reason = ev.reason.clone();
+        let vicoa_available_decisions = ev.effective_available_decisions();
+        let vicoa_network_approval_context = ev.network_approval_context.clone();
+        let vicoa_additional_permissions = ev.additional_permissions.clone();
 
         let available_decisions = ev.effective_available_decisions();
         let request = ApprovalRequest::Exec {
@@ -308,7 +313,14 @@ impl ChatWidget {
         self.bottom_pane
             .push_approval_request(request, &self.config.features);
         if let Some(vicoa) = self.vicoa.as_mut() {
-            vicoa.send_exec_approval_request(vicoa_request_id, vicoa_command, vicoa_reason);
+            vicoa.send_exec_approval_request(
+                vicoa_request_id,
+                vicoa_command,
+                vicoa_reason,
+                vicoa_available_decisions,
+                vicoa_network_approval_context,
+                vicoa_additional_permissions,
+            );
         }
         self.set_ambient_pet_notification(
             crate::pets::PetNotificationKind::Waiting,

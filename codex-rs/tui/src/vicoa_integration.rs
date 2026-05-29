@@ -217,6 +217,24 @@ impl VicoaBridge {
                         codex_core::vicoa_client::append_to_wrapper_log(&log_path,"[Bridge] control: persist_only — ignored\n");
                         return;
                     }
+                    ("interrupt", _) => {
+                        // Dashboard "Stop" button. Mirrors
+                        // vicoa.claude_code.input_request_manager._handle_interrupt_action:
+                        // cancel anything we're holding for the user and
+                        // dispatch the same op a local Ctrl-C would
+                        // (AppCommand::Interrupt). The chatwidget's
+                        // on_interrupted_turn hook will fire on_user_interrupt
+                        // back to the bridge so the WS listener is cleaned up.
+                        if let Ok(mut q) = pending.lock() {
+                            q.clear();
+                        }
+                        codex_core::vicoa_client::append_to_wrapper_log(
+                            &log_path,
+                            "[Bridge] control: interrupt — dispatching AppCommand::Interrupt\n",
+                        );
+                        app_event_tx.interrupt();
+                        return;
+                    }
                     ("ask_user_question", "cancel") => {
                         if let Ok(mut q) = pending.lock() {
                             // Drop the matching pending entry so the next
@@ -377,14 +395,32 @@ impl VicoaBridge {
     }
 
     /// Send an approval request to Vicoa (exec) and start polling.
+    ///
+    /// `available_decisions` + `network_approval_context` +
+    /// `additional_permissions` carry the same context the local
+    /// `exec_options` (bottom_pane/approval_overlay.rs) consults so the
+    /// dashboard prompt can show the exact same option labels the user
+    /// sees in the TUI ("Yes, just this once" vs "Yes, proceed", the
+    /// dynamic execpolicy-amendment text, network-policy variants, etc.).
+    #[allow(clippy::too_many_arguments)]
     pub fn send_exec_approval_request(
         &mut self,
         request_id: String,
         command: Vec<String>,
         reason: Option<String>,
+        available_decisions: Vec<codex_app_server_protocol::CommandExecutionApprovalDecision>,
+        network_approval_context:
+            Option<codex_app_server_protocol::NetworkApprovalContext>,
+        additional_permissions:
+            Option<codex_app_server_protocol::AdditionalPermissionProfile>,
     ) {
-        let approval_msg =
-            crate::vicoa_format::format_exec_approval_request(&command, reason.as_deref());
+        let approval_msg = crate::vicoa_format::format_exec_approval_request(
+            &command,
+            reason.as_deref(),
+            &available_decisions,
+            network_approval_context.as_ref(),
+            additional_permissions.as_ref(),
+        );
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
         let pending = self.pending.clone();

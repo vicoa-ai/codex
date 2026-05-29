@@ -212,12 +212,107 @@ fn format_mcp_invocation(invocation: &McpInvocation) -> String {
 }
 
 /// Format an exec approval request message with command and options.
-pub fn format_exec_approval_request(command: &[String], reason: Option<&str>) -> String {
+///
+/// The option labels are derived from `available_decisions` plus the
+/// network / additional-permission context so they match exactly what the
+/// codex TUI renders (see `exec_options` in
+/// bottom_pane/approval_overlay.rs). That way the dashboard button text
+/// the user clicks is identical to what they'd see in the terminal —
+/// "Yes, just this once" for network prompts, the dynamic
+/// `Yes, and don't ask again for commands that start with \`<prefix>\``
+/// for execpolicy amendments, the host-allow / host-block pair for
+/// network policy amendments, and so on. When no decisions are supplied
+/// we fall back to the three-option default the old code shipped.
+pub fn format_exec_approval_request(
+    command: &[String],
+    reason: Option<&str>,
+    available_decisions: &[codex_app_server_protocol::CommandExecutionApprovalDecision],
+    network_approval_context: Option<&codex_app_server_protocol::NetworkApprovalContext>,
+    additional_permissions: Option<&codex_app_server_protocol::AdditionalPermissionProfile>,
+) -> String {
+    use std::fmt::Write as _;
     let command_str = command.join(" ");
     let reason_str = reason.unwrap_or("Agent wants to execute a command");
+
+    let labels =
+        exec_option_labels(available_decisions, network_approval_context, additional_permissions);
+    let mut options_block = String::from("[OPTIONS]\n");
+    for (idx, label) in labels.iter().enumerate() {
+        let _ = writeln!(&mut options_block, "{}. {label}", idx + 1);
+    }
+    options_block.push_str("[/OPTIONS]");
+
     format!(
-        "**Execute command?**\n\n{reason_str}\n\n```bash\n{command_str}\n```\n\n[OPTIONS]\n1. Yes, proceed\n2. Yes, and don't ask again\n3. No, and tell Codex what to do differently\n[/OPTIONS]"
+        "**Execute command?**\n\n{reason_str}\n\n```bash\n{command_str}\n```\n\n{options_block}"
     )
+}
+
+/// Derive the dashboard-facing option labels for an exec approval prompt.
+///
+/// Mirrors `bottom_pane::approval_overlay::exec_options` — every label
+/// branch in that function maps to a branch here, so a TUI option and the
+/// dashboard option for the same decision read identically. When
+/// `available_decisions` is empty (older protocol senders) we ship a
+/// safe three-option default (Approve / Approve+Session / Cancel) so the
+/// dashboard never ends up button-less.
+fn exec_option_labels(
+    available_decisions: &[codex_app_server_protocol::CommandExecutionApprovalDecision],
+    network_approval_context: Option<&codex_app_server_protocol::NetworkApprovalContext>,
+    additional_permissions: Option<&codex_app_server_protocol::AdditionalPermissionProfile>,
+) -> Vec<String> {
+    use codex_app_server_protocol::CommandExecutionApprovalDecision as Dec;
+    use codex_app_server_protocol::NetworkPolicyRuleAction;
+
+    if available_decisions.is_empty() {
+        return vec![
+            "Yes, proceed".to_string(),
+            "Yes, and don't ask again".to_string(),
+            "No, and tell Codex what to do differently".to_string(),
+        ];
+    }
+
+    available_decisions
+        .iter()
+        .filter_map(|decision| match decision {
+            Dec::Accept => Some(if network_approval_context.is_some() {
+                "Yes, just this once".to_string()
+            } else {
+                "Yes, proceed".to_string()
+            }),
+            Dec::AcceptWithExecpolicyAmendment { execpolicy_amendment } => {
+                // The TUI prefix-renders the bash form of the command and
+                // skips amendments whose command spans multiple lines; do
+                // the same so the dashboard label matches.
+                let prefix = execpolicy_amendment.command.join(" ");
+                if prefix.contains('\n') || prefix.contains('\r') {
+                    None
+                } else {
+                    Some(format!(
+                        "Yes, and don't ask again for commands that start with `{prefix}`"
+                    ))
+                }
+            }
+            Dec::AcceptForSession => Some(if network_approval_context.is_some() {
+                "Yes, and allow this host for this conversation".to_string()
+            } else if additional_permissions.is_some() {
+                "Yes, and allow these permissions for this session".to_string()
+            } else {
+                "Yes, and don't ask again for this command in this session".to_string()
+            }),
+            Dec::ApplyNetworkPolicyAmendment { network_policy_amendment } => {
+                Some(match network_policy_amendment.action {
+                    NetworkPolicyRuleAction::Allow => {
+                        "Yes, and allow this host in the future".to_string()
+                    }
+                    NetworkPolicyRuleAction::Deny => {
+                        "No, and block this host in the future".to_string()
+                    }
+                })
+            }
+            Dec::Decline => Some("No, continue without running it".to_string()),
+            Dec::Cancel => Some("No, and tell Codex what to do differently".to_string()),
+        })
+        .collect()
 }
 
 /// Format a patch approval request message with optional reason, grant root, and details.
@@ -252,7 +347,7 @@ pub fn format_patch_approval_request(
         approval_msg.push_str(details);
     }
     approval_msg.push_str(
-        "\n\n**Apply changes?**\n\n[OPTIONS]\n1. Yes, proceed\n2. No, and tell Codex what to do differently\n[/OPTIONS]",
+        "\n\n**Apply changes?**\n\n[OPTIONS]\n1. Yes, proceed\n2. Yes, and don't ask again\n3. No, and tell Codex what to do differently\n[/OPTIONS]",
     );
     approval_msg
 }
@@ -380,8 +475,14 @@ mod tests {
 
     #[test]
     fn exec_approval_request_uses_terminal_style_labels() {
-        let message =
-            format_exec_approval_request(&["git".to_string(), "status".to_string()], None);
+        // Empty `available_decisions` → hardcoded three-option fallback.
+        let message = format_exec_approval_request(
+            &["git".to_string(), "status".to_string()],
+            None,
+            &[],
+            None,
+            None,
+        );
         let expected = "**Execute command?**\n\nAgent wants to execute a command\n\n```bash\ngit status\n```\n\n[OPTIONS]\n1. Yes, proceed\n2. Yes, and don't ask again\n3. No, and tell Codex what to do differently\n[/OPTIONS]";
         assert_eq!(message, expected);
     }
@@ -389,7 +490,7 @@ mod tests {
     #[test]
     fn patch_approval_request_uses_terminal_style_labels() {
         let message = format_patch_approval_request(1, 2, 1, None, None, None);
-        let expected = "**Proposed patch to 1 file (+2 -1)**\n\n**Apply changes?**\n\n[OPTIONS]\n1. Yes, proceed\n2. No, and tell Codex what to do differently\n[/OPTIONS]";
+        let expected = "**Proposed patch to 1 file (+2 -1)**\n\n**Apply changes?**\n\n[OPTIONS]\n1. Yes, proceed\n2. Yes, and don't ask again\n3. No, and tell Codex what to do differently\n[/OPTIONS]";
         assert_eq!(message, expected);
     }
 
