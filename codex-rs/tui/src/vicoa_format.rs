@@ -257,6 +257,47 @@ pub fn format_patch_approval_request(
     approval_msg
 }
 
+/// Format an agent request_user_input event (codex's AskUserQuestion analog)
+/// as a markdown prompt for Vicoa.
+///
+/// One question becomes a single `**header**` line, the question body, and
+/// an `[OPTIONS]` block (only if the question has a fixed option list).
+/// Multiple questions are separated by `---` rules. Secret questions get
+/// an inline hint so the dashboard knows to render a masked input — the
+/// actual handling is dashboard-side; the wire format is unchanged.
+pub fn format_user_input_request(
+    questions: &[codex_app_server_protocol::ToolRequestUserInputQuestion],
+) -> String {
+    use std::fmt::Write as _;
+    let mut msg = String::new();
+    for (i, q) in questions.iter().enumerate() {
+        if i > 0 {
+            msg.push_str("\n---\n\n");
+        }
+        if !q.header.is_empty() {
+            let _ = writeln!(&mut msg, "**{}**\n", q.header);
+        }
+        msg.push_str(&q.question);
+        if q.is_secret {
+            msg.push_str("\n\n_(Codex is asking for a secret value; the dashboard will mask your reply.)_");
+        }
+        if let Some(options) = &q.options
+            && !options.is_empty()
+        {
+            msg.push_str("\n\n[OPTIONS]\n");
+            for (j, opt) in options.iter().enumerate() {
+                let _ = write!(&mut msg, "{}. {}", j + 1, opt.label);
+                if !opt.description.is_empty() {
+                    let _ = write!(&mut msg, " - {}", opt.description);
+                }
+                msg.push('\n');
+            }
+            msg.push_str("[/OPTIONS]");
+        }
+    }
+    msg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

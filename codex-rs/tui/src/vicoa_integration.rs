@@ -1,5 +1,9 @@
+use codex_app_server_protocol::ToolRequestUserInputAnswer;
+use codex_app_server_protocol::ToolRequestUserInputQuestion;
+use codex_app_server_protocol::ToolRequestUserInputResponse;
 use codex_core::vicoa_client::VicoaClient;
 use codex_protocol::config_types::CollaborationModeMask;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -20,10 +24,20 @@ pub(crate) struct VicoaBridge {
     pending: Arc<Mutex<VecDeque<(String, ApprovalKind)>>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// What's currently waiting on a Vicoa response.
+///
+/// Exec / Patch resolve through `ReviewDecision`. UserInput resolves through
+/// `ToolRequestUserInputResponse`, which needs the original questions to
+/// decode the response text (option labels vs option numbers vs free text).
+#[derive(Debug, Clone)]
 pub(crate) enum ApprovalKind {
     Exec,
     Patch,
+    UserInput {
+        /// Snapshot of the questions so the polling callback can map response
+        /// text → answers without holding a reference back into chatwidget.
+        questions: Vec<ToolRequestUserInputQuestion>,
+    },
 }
 
 impl VicoaBridge {
@@ -155,35 +169,42 @@ impl VicoaBridge {
     ) {
         info!("VicoaBridge: starting polling loop");
         client.start_polling(move |text: String| {
-            // Resolution rules (mirrors vicoa.claude_code._process_queued_message):
-            // - Yes/Always/No labels (or "1"/"2"/"3", case-insensitive) when an
-            //   approval is pending → resolve the modal with the matched decision.
-            // - Free-form text when an approval is pending → Abort the modal AND
-            //   forward the text as a fresh user message (don't drop the user's
-            //   instructions). Python wrapper does Esc-then-forward; the Rust
-            //   path achieves the same effect by sending Abort, which cancels
-            //   the current turn, then submitting the text as the next turn.
-            // - Anything else → submit as a normal user turn.
-            let pending_decision = parse_approval_response(&text);
-            let pending_kind = pending.lock().ok().and_then(|mut q| q.pop_front());
-            match (pending_decision, pending_kind) {
-                (Some(decision), Some(_)) => {
-                    app_event_tx.send(AppEvent::ResolveApproval { decision });
+            // Pop the front pending entry (if any) and dispatch based on its
+            // kind. The polling queue is FIFO, so whatever the agent asked
+            // for last is what the dashboard reply is answering.
+            let pending_entry = pending.lock().ok().and_then(|mut q| q.pop_front());
+            match pending_entry {
+                Some((_id, ApprovalKind::Exec)) | Some((_id, ApprovalKind::Patch)) => {
+                    // Exec / Patch approval: try to parse the dashboard label
+                    // into a ReviewDecision. If we can't, treat it as a
+                    // free-form reply: abort the modal so Codex stops the
+                    // current turn, then forward the text as a fresh user
+                    // turn so the user's instructions still reach the model.
+                    match parse_approval_response(&text) {
+                        Some(decision) => {
+                            app_event_tx.send(AppEvent::ResolveApproval { decision });
+                            return;
+                        }
+                        None => {
+                            app_event_tx.send(AppEvent::ResolveApproval {
+                                decision: codex_protocol::protocol::ReviewDecision::Abort,
+                            });
+                            // fall through to submit text below
+                        }
+                    }
+                }
+                Some((item_id, ApprovalKind::UserInput { questions })) => {
+                    // request_user_input answer: build a response keyed by
+                    // question id and dispatch as an Op::UserInputAnswer.
+                    // The app server resolves the pending request → that
+                    // emits ServerRequestResolved → bottom_pane dismisses
+                    // the modal. So we don't have to dismiss it ourselves.
+                    let response = build_user_input_response(&text, &questions);
+                    app_event_tx.user_input_answer(item_id, response);
                     return;
                 }
-                (None, Some(_)) => {
-                    // Free-form reply with a pending approval: abort the modal
-                    // first so Codex stops the current turn, then submit the
-                    // text so the user's instructions reach the model.
-                    app_event_tx.send(AppEvent::ResolveApproval {
-                        decision: codex_protocol::protocol::ReviewDecision::Abort,
-                    });
-                    // fall through to submit text below
-                }
-                (Some(_), None) | (None, None) => {
-                    // Either a Yes/No-shaped reply with no modal up (treat as
-                    // fresh user input) or genuinely free-form text — submit
-                    // it as a normal user turn below.
+                None => {
+                    // Nothing pending — treat as a fresh user turn.
                 }
             }
             // Submit as a normal user turn so the latest ChatWidget builds a proper Op::UserTurn.
@@ -295,6 +316,116 @@ impl VicoaBridge {
                 VicoaBridge::start_polling_impl(client, app_event_tx, pending.clone());
             }
         });
+    }
+
+    /// Mirror an agent-initiated request_user_input event (codex's AskUserQuestion
+    /// analog) to Vicoa and start polling for the response. The `item_id` is the
+    /// `call_id` the agent expects in the answer Op; `questions` are sent
+    /// verbatim plus an `[OPTIONS]` block for any question that has a fixed
+    /// option list, so the dashboard can render buttons the user can pick.
+    ///
+    /// We snapshot the questions into the pending queue so the polling callback
+    /// can decode the response text (option label, option number, or free
+    /// text) without having to look up state on the chatwidget.
+    pub fn send_user_input_request(
+        &mut self,
+        item_id: String,
+        questions: &[ToolRequestUserInputQuestion],
+    ) {
+        let prompt = crate::vicoa_format::format_user_input_request(questions);
+        let questions = questions.to_vec();
+        let client = self.client.clone();
+        let app_event_tx = self.app_event_tx.clone();
+        let pending = self.pending.clone();
+        tokio::spawn(async move {
+            if let Ok(id) = client.send_agent_message(&prompt, true).await {
+                client.set_last_read_message_id(id);
+                client.append_log(&format!(
+                    "Sent user_input request - Item ID: {item_id}, Questions: {}\n",
+                    questions.len(),
+                ));
+                if let Ok(mut q) = pending.lock() {
+                    q.push_back((item_id, ApprovalKind::UserInput { questions }));
+                }
+                VicoaBridge::start_polling_impl(client, app_event_tx, pending.clone());
+            }
+        });
+    }
+}
+
+/// Build a `ToolRequestUserInputResponse` from a single free-form dashboard
+/// reply.
+///
+/// v1 scope: optimised for single-question prompts. For multi-question
+/// prompts we put the whole text into the first question's answer and leave
+/// the rest empty — the agent will see an incomplete answer and (we expect)
+/// surface a sensible failure rather than hang silently. Multi-question
+/// support can be added once the dashboard grows a structured form UI.
+///
+/// For the first question we try, in order:
+/// - If the question has options and the text matches a 1-based digit:
+///   return that option's label.
+/// - If the question has options and the text equals an option label
+///   (case-insensitive, ignoring an optional trailing ` (key)` hint that
+///   the dashboard may append): return that label.
+/// - Otherwise: return the raw text. Works for free-text questions and
+///   "Other" entries on multiple-choice questions.
+fn build_user_input_response(
+    text: &str,
+    questions: &[ToolRequestUserInputQuestion],
+) -> ToolRequestUserInputResponse {
+    let trimmed = text.trim().to_string();
+    let lowered = trimmed.to_lowercase();
+    let mut answers: HashMap<String, ToolRequestUserInputAnswer> = HashMap::new();
+    for (idx, question) in questions.iter().enumerate() {
+        let answer_text = if idx == 0 {
+            match question.options.as_deref() {
+                Some(options) if !options.is_empty() => {
+                    // Digit match — 1-based index into the options list.
+                    if let Ok(n) = trimmed.parse::<usize>()
+                        && n >= 1
+                        && let Some(opt) = options.get(n - 1)
+                    {
+                        opt.label.clone()
+                    } else {
+                        // Label match (strip a trailing " (...)" hint the
+                        // dashboard appends, e.g. "Yes (y)").
+                        let body = strip_dashboard_hint(&lowered);
+                        let matched = options.iter().find(|opt| {
+                            let opt_lower = opt.label.trim().to_lowercase();
+                            opt_lower == body || opt_lower == lowered
+                        });
+                        match matched {
+                            Some(opt) => opt.label.clone(),
+                            None => trimmed.clone(),
+                        }
+                    }
+                }
+                _ => trimmed.clone(),
+            }
+        } else {
+            // Best-effort: leave later questions empty. See doc comment above.
+            String::new()
+        };
+        answers.insert(
+            question.id.clone(),
+            ToolRequestUserInputAnswer {
+                answers: vec![answer_text],
+            },
+        );
+    }
+    ToolRequestUserInputResponse { answers }
+}
+
+/// Strip a trailing " (key)" or " (esc)" annotation the dashboard may append
+/// to button labels — e.g. `"yes, proceed (y)"` -> `"yes, proceed"`.
+fn strip_dashboard_hint(lowered: &str) -> String {
+    if let Some(open) = lowered.rfind(" (")
+        && lowered.ends_with(')')
+    {
+        lowered[..open].trim().to_string()
+    } else {
+        lowered.to_string()
     }
 }
 

@@ -466,7 +466,18 @@ impl ChatWidget {
             (count, _) => format!("{count} questions requested"),
         };
         self.notify(Notification::PlanModePrompt { title });
+        // Capture what the Vicoa bridge needs before `ev` is consumed by
+        // bottom_pane. Item id is what the agent expects in the answer Op.
+        let vicoa_dispatch = self
+            .vicoa
+            .as_ref()
+            .map(|_| (ev.item_id.clone(), ev.questions.clone()));
         self.bottom_pane.push_user_input_request(ev);
+        if let Some((item_id, questions)) = vicoa_dispatch
+            && let Some(vicoa) = self.vicoa.as_mut()
+        {
+            vicoa.send_user_input_request(item_id, &questions);
+        }
         self.set_ambient_pet_notification(
             crate::pets::PetNotificationKind::Waiting,
             /*body*/ None,
