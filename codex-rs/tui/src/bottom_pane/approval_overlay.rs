@@ -600,6 +600,59 @@ impl BottomPaneView for ApprovalOverlay {
     fn terminal_title_requires_action(&self) -> bool {
         true
     }
+
+    /// Resolve the current approval modal using a decision routed in from
+    /// the Vicoa dashboard. The protocol-level `ReviewDecision` is converted
+    /// to the app-server typed decision the local handlers already use, so
+    /// remote selections take exactly the same code path as a local TUI
+    /// selection. Returns true when handled; the bottom pane uses that to
+    /// pop this view from the stack.
+    fn try_external_approval(
+        &mut self,
+        decision: codex_protocol::protocol::ReviewDecision,
+    ) -> bool {
+        if self.current_complete {
+            return false;
+        }
+        let Some(request) = self.current_request.as_ref() else {
+            return false;
+        };
+        match request.clone() {
+            ApprovalRequest::Exec { id, command, .. } => {
+                let exec_decision: CommandExecutionApprovalDecision = decision.into();
+                self.handle_exec_decision(&id, &command, exec_decision);
+            }
+            ApprovalRequest::ApplyPatch { id, .. } => {
+                let patch_decision = match decision {
+                    codex_protocol::protocol::ReviewDecision::Approved
+                    | codex_protocol::protocol::ReviewDecision::ApprovedExecpolicyAmendment { .. }
+                    | codex_protocol::protocol::ReviewDecision::NetworkPolicyAmendment { .. } => {
+                        FileChangeApprovalDecision::Accept
+                    }
+                    codex_protocol::protocol::ReviewDecision::ApprovedForSession => {
+                        FileChangeApprovalDecision::AcceptForSession
+                    }
+                    codex_protocol::protocol::ReviewDecision::Denied
+                    | codex_protocol::protocol::ReviewDecision::TimedOut => {
+                        FileChangeApprovalDecision::Decline
+                    }
+                    codex_protocol::protocol::ReviewDecision::Abort => {
+                        FileChangeApprovalDecision::Cancel
+                    }
+                };
+                self.handle_patch_decision(&id, patch_decision);
+            }
+            // Permissions and MCP elicitation prompts carry payloads that
+            // can't be expressed as a plain ReviewDecision, so we leave them
+            // to be resolved locally from the TUI.
+            ApprovalRequest::Permissions { .. } | ApprovalRequest::McpElicitation { .. } => {
+                return false;
+            }
+        }
+        self.current_complete = true;
+        self.advance_queue();
+        true
+    }
 }
 
 impl Renderable for ApprovalOverlay {
