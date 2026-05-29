@@ -233,7 +233,29 @@ impl ChatWidget {
         // when the input isn't actually a slash command. We don't care
         // about its QueueDrain return — we're not in a drain loop.
         if user_message.text.trim_start().starts_with('/') {
+            // Snapshot before the move so the Vicoa acknowledgment can
+            // reference the command verbatim.
+            let slash_text = user_message.text.clone();
             let _ = self.submit_queued_slash_prompt(user_message);
+            // Slash commands mostly mutate local UI state (mode switch,
+            // session reset, etc.) and don't emit anything the existing
+            // agent-message mirror would relay. Without an explicit
+            // acknowledgment the dashboard has no signal that the
+            // command was even received, let alone executed. Send a
+            // tiny note so the user sees it landed. (Local-typed slash
+            // commands have the same gap — addressing only the Vicoa
+            // path here since that's where the silence is felt.)
+            if from_vicoa && let Some(vicoa) = self.vicoa.as_ref() {
+                let command = slash_text
+                    .trim_start()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if !command.is_empty() {
+                    vicoa.send_note(format!("✅ Codex executed `{command}`."));
+                }
+            }
         } else if should_queue {
             self.queue_user_message(user_message);
         } else {

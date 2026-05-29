@@ -392,6 +392,15 @@ fn build_user_input_response(
 ) -> ToolRequestUserInputResponse {
     let trimmed = text.trim().to_string();
     let lowered = trimmed.to_lowercase();
+    // The dashboard may echo back the option in several shapes depending on
+    // which UI rendered it:
+    //   "Code change"
+    //   "Code change - I should inspect the repo..."
+    //   "1. Code change - I should inspect the repo..."
+    //   "Code change (y)"
+    // Normalising both the reply and each option's candidate forms once up
+    // front lets the per-option match be a simple equality check.
+    let normalized_reply = normalize_option_reply(&lowered);
     let mut answers: HashMap<String, ToolRequestUserInputAnswer> = HashMap::new();
     for (idx, question) in questions.iter().enumerate() {
         let answer_text = if idx == 0 {
@@ -412,21 +421,17 @@ fn build_user_input_response(
                             trimmed.clone()
                         }
                     } else {
-                        // Label match (strip a trailing " (...)" hint the
-                        // dashboard appends, e.g. "Yes (y)"). Match the
-                        // synthetic "None of the above" label too.
-                        let body = strip_dashboard_hint(&lowered);
-                        let matched_label = options.iter().find_map(|opt| {
-                            let opt_lower = opt.label.trim().to_lowercase();
-                            (opt_lower == body || opt_lower == lowered)
-                                .then(|| opt.label.clone())
-                        });
+                        // Match the reply against every shape we might have
+                        // sent for each option (bare label, label + " - "
+                        // description, prefixed with "N. ", etc.).
+                        let matched_label =
+                            options.iter().enumerate().find_map(|(i, opt)| {
+                                option_matches_reply(i, opt, &lowered, &normalized_reply)
+                                    .then(|| opt.label.clone())
+                            });
                         if let Some(label) = matched_label {
                             label
-                        } else if question.is_other
-                            && (body == OTHER_OPTION_LABEL.to_lowercase()
-                                || lowered == OTHER_OPTION_LABEL.to_lowercase())
-                        {
+                        } else if question.is_other && reply_is_none_of_the_above(&normalized_reply, options.len()) {
                             OTHER_OPTION_LABEL.to_string()
                         } else {
                             trimmed.clone()
@@ -447,6 +452,75 @@ fn build_user_input_response(
         );
     }
     ToolRequestUserInputResponse { answers }
+}
+
+/// Normalise a dashboard reply for option matching:
+/// - strip a trailing ` (key)` / ` (esc)` hint the terminal may have left
+///   on (the dashboard often echoes labels verbatim);
+/// - strip a leading `N. ` index prefix.
+///
+/// Caller already lowercased; we just shed structural bits.
+fn normalize_option_reply(lowered: &str) -> String {
+    let without_hint = strip_dashboard_hint(lowered);
+    strip_leading_number_prefix(&without_hint)
+        .map(str::to_string)
+        .unwrap_or(without_hint)
+}
+
+/// Match a reply against every shape we might have rendered for an option:
+/// bare label, label + " - " description, and either form prefixed with
+/// "N. ". `lowered` is the raw lowercased reply; `normalized` has had the
+/// hint suffix and index prefix stripped.
+fn option_matches_reply(
+    index: usize,
+    opt: &codex_app_server_protocol::ToolRequestUserInputOption,
+    lowered: &str,
+    normalized: &str,
+) -> bool {
+    let label = opt.label.trim().to_lowercase();
+    let description = opt.description.trim().to_lowercase();
+    let label_with_desc = if description.is_empty() {
+        label.clone()
+    } else {
+        format!("{label} - {description}")
+    };
+    let n = index + 1;
+    let label_indexed = format!("{n}. {label}");
+    let label_with_desc_indexed = format!("{n}. {label_with_desc}");
+
+    let candidates = [
+        &label,
+        &label_with_desc,
+        &label_indexed,
+        &label_with_desc_indexed,
+    ];
+    candidates
+        .into_iter()
+        .any(|cand| cand == lowered || cand == normalized)
+}
+
+/// Whether the reply matches the synthetic "None of the above" option that
+/// codex (and our format_user_input_request) appends when `is_other` is set.
+fn reply_is_none_of_the_above(normalized: &str, options_len: usize) -> bool {
+    let label = OTHER_OPTION_LABEL.to_lowercase();
+    let indexed = format!("{}. {label}", options_len + 1);
+    normalized == label || normalized == indexed
+}
+
+/// Strip a leading `N. ` (one or more ASCII digits, dot, space) from a
+/// lowercased string. Returns `None` when there's no such prefix so the
+/// caller can keep the original.
+fn strip_leading_number_prefix(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' ' {
+        Some(&text[i + 2..])
+    } else {
+        None
+    }
 }
 
 /// Strip a trailing " (key)" or " (esc)" annotation the dashboard may append
