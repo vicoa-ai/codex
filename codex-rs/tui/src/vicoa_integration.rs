@@ -193,14 +193,16 @@ impl VicoaBridge {
                         }
                     }
                 }
-                Some((item_id, ApprovalKind::UserInput { questions })) => {
+                Some((turn_id, ApprovalKind::UserInput { questions })) => {
                     // request_user_input answer: build a response keyed by
                     // question id and dispatch as an Op::UserInputAnswer.
+                    // The id parameter the app server expects is the TURN id
+                    // (see pop_user_input_request_for_turn) — not the item id.
                     // The app server resolves the pending request → that
                     // emits ServerRequestResolved → bottom_pane dismisses
                     // the modal. So we don't have to dismiss it ourselves.
                     let response = build_user_input_response(&text, &questions);
-                    app_event_tx.user_input_answer(item_id, response);
+                    app_event_tx.user_input_answer(turn_id, response);
                     return;
                 }
                 None => {
@@ -319,17 +321,25 @@ impl VicoaBridge {
     }
 
     /// Mirror an agent-initiated request_user_input event (codex's AskUserQuestion
-    /// analog) to Vicoa and start polling for the response. The `item_id` is the
-    /// `call_id` the agent expects in the answer Op; `questions` are sent
-    /// verbatim plus an `[OPTIONS]` block for any question that has a fixed
-    /// option list, so the dashboard can render buttons the user can pick.
+    /// analog) to Vicoa and start polling for the response.
     ///
-    /// We snapshot the questions into the pending queue so the polling callback
-    /// can decode the response text (option label, option number, or free
-    /// text) without having to look up state on the chatwidget.
+    /// `turn_id` is what `Op::UserInputAnswer { id, .. }` is keyed by — the
+    /// app server's `pop_user_input_request_for_turn` looks up the pending
+    /// request by turn id, NOT the item id. Get this wrong and the
+    /// resolution path silently fails over to a "Not available in TUI yet"
+    /// error. The local view does the same lookup with
+    /// `self.request.turn_id.clone()` (bottom_pane/request_user_input/mod.rs).
+    ///
+    /// Questions are sent verbatim plus an `[OPTIONS]` block for any
+    /// question that has a fixed option list, with an extra "None of the
+    /// above" row when `is_other` is set (matching the local TUI's
+    /// auto-appended option). The questions are snapshotted into the
+    /// pending queue so the polling callback can decode the response text
+    /// (option label, 1-based index, or free text) without holding a
+    /// reference back into chatwidget.
     pub fn send_user_input_request(
         &mut self,
-        item_id: String,
+        turn_id: String,
         questions: &[ToolRequestUserInputQuestion],
     ) {
         let prompt = crate::vicoa_format::format_user_input_request(questions);
@@ -341,17 +351,22 @@ impl VicoaBridge {
             if let Ok(id) = client.send_agent_message(&prompt, true).await {
                 client.set_last_read_message_id(id);
                 client.append_log(&format!(
-                    "Sent user_input request - Item ID: {item_id}, Questions: {}\n",
+                    "Sent user_input request - Turn ID: {turn_id}, Questions: {}\n",
                     questions.len(),
                 ));
                 if let Ok(mut q) = pending.lock() {
-                    q.push_back((item_id, ApprovalKind::UserInput { questions }));
+                    q.push_back((turn_id, ApprovalKind::UserInput { questions }));
                 }
                 VicoaBridge::start_polling_impl(client, app_event_tx, pending.clone());
             }
         });
     }
 }
+
+/// Label used for the synthetic "None of the above" option codex adds when
+/// a question has `is_other: true`. Must match the local TUI constant
+/// `OTHER_OPTION_LABEL` (bottom_pane/request_user_input/mod.rs).
+const OTHER_OPTION_LABEL: &str = "None of the above";
 
 /// Build a `ToolRequestUserInputResponse` from a single free-form dashboard
 /// reply.
@@ -364,7 +379,8 @@ impl VicoaBridge {
 ///
 /// For the first question we try, in order:
 /// - If the question has options and the text matches a 1-based digit:
-///   return that option's label.
+///   return that option's label (or "None of the above" when the index
+///   points at the synthetic `is_other` row).
 /// - If the question has options and the text equals an option label
 ///   (case-insensitive, ignoring an optional trailing ` (key)` hint that
 ///   the dashboard may append): return that label.
@@ -381,23 +397,39 @@ fn build_user_input_response(
         let answer_text = if idx == 0 {
             match question.options.as_deref() {
                 Some(options) if !options.is_empty() => {
-                    // Digit match — 1-based index into the options list.
+                    // Digit match — 1-based index into the options list,
+                    // plus an extra "None of the above" slot when is_other.
                     if let Ok(n) = trimmed.parse::<usize>()
                         && n >= 1
-                        && let Some(opt) = options.get(n - 1)
                     {
-                        opt.label.clone()
+                        if let Some(opt) = options.get(n - 1) {
+                            opt.label.clone()
+                        } else if question.is_other && n == options.len() + 1 {
+                            OTHER_OPTION_LABEL.to_string()
+                        } else {
+                            // Out-of-range digit: fall back to raw text so
+                            // the agent at least sees what the user typed.
+                            trimmed.clone()
+                        }
                     } else {
                         // Label match (strip a trailing " (...)" hint the
-                        // dashboard appends, e.g. "Yes (y)").
+                        // dashboard appends, e.g. "Yes (y)"). Match the
+                        // synthetic "None of the above" label too.
                         let body = strip_dashboard_hint(&lowered);
-                        let matched = options.iter().find(|opt| {
+                        let matched_label = options.iter().find_map(|opt| {
                             let opt_lower = opt.label.trim().to_lowercase();
-                            opt_lower == body || opt_lower == lowered
+                            (opt_lower == body || opt_lower == lowered)
+                                .then(|| opt.label.clone())
                         });
-                        match matched {
-                            Some(opt) => opt.label.clone(),
-                            None => trimmed.clone(),
+                        if let Some(label) = matched_label {
+                            label
+                        } else if question.is_other
+                            && (body == OTHER_OPTION_LABEL.to_lowercase()
+                                || lowered == OTHER_OPTION_LABEL.to_lowercase())
+                        {
+                            OTHER_OPTION_LABEL.to_string()
+                        } else {
+                            trimmed.clone()
                         }
                     }
                 }

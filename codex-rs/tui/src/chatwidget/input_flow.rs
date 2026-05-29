@@ -189,20 +189,28 @@ impl ChatWidget {
         mut collaboration_mode: CollaborationModeMask,
         from_vicoa: bool,
     ) {
-        if collaboration_mode.mode == Some(ModeKind::Plan)
-            && let Some(effort) = self.config.plan_mode_reasoning_effort
-        {
-            collaboration_mode.reasoning_effort = Some(Some(effort));
+        // Local plan-mode submissions explicitly carry a collaboration mask
+        // and we apply it. Vicoa-remote messages just answer whatever turn
+        // is open; they should NOT try to switch the active mask. Without
+        // this guard, a dashboard reply during a running plan-mode turn
+        // triggered "Cannot switch collaboration mode while a turn is
+        // running" and the reply was dropped.
+        if !from_vicoa {
+            if collaboration_mode.mode == Some(ModeKind::Plan)
+                && let Some(effort) = self.config.plan_mode_reasoning_effort
+            {
+                collaboration_mode.reasoning_effort = Some(Some(effort));
+            }
+            if self.turn_lifecycle.agent_turn_running
+                && self.active_collaboration_mask.as_ref() != Some(&collaboration_mode)
+            {
+                self.add_error_message(
+                    "Cannot switch collaboration mode while a turn is running.".to_string(),
+                );
+                return;
+            }
+            self.set_collaboration_mask_from_user_action(collaboration_mode);
         }
-        if self.turn_lifecycle.agent_turn_running
-            && self.active_collaboration_mask.as_ref() != Some(&collaboration_mode)
-        {
-            self.add_error_message(
-                "Cannot switch collaboration mode while a turn is running.".to_string(),
-            );
-            return;
-        }
-        self.set_collaboration_mask_from_user_action(collaboration_mode);
         let should_queue = self.is_plan_streaming_in_tui();
         let user_message = UserMessage {
             text,
@@ -217,7 +225,16 @@ impl ChatWidget {
             // is skipped after the queue drain.
             mirror_to_vicoa: !from_vicoa,
         };
-        if should_queue {
+        // Slash commands: locally-typed `/plan` etc. are parsed by the
+        // composer into InputResult::Command before reaching submit code.
+        // Vicoa-remote text bypasses the composer, so we parse + dispatch
+        // here. submit_queued_slash_prompt handles unknown / malformed
+        // names (info message) and falls back to submitting as plain text
+        // when the input isn't actually a slash command. We don't care
+        // about its QueueDrain return — we're not in a drain loop.
+        if user_message.text.trim_start().starts_with('/') {
+            let _ = self.submit_queued_slash_prompt(user_message);
+        } else if should_queue {
             self.queue_user_message(user_message);
         } else {
             self.submit_user_message(user_message);

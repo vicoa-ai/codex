@@ -265,10 +265,22 @@ pub fn format_patch_approval_request(
 /// Multiple questions are separated by `---` rules. Secret questions get
 /// an inline hint so the dashboard knows to render a masked input — the
 /// actual handling is dashboard-side; the wire format is unchanged.
+///
+/// When `is_other` is set on a question that has options, we append a
+/// synthetic "None of the above" row to mirror the codex TUI which adds
+/// the same option automatically. The dashboard's reply with that label
+/// (or its index) is decoded back into the same string the local view
+/// would send.
 pub fn format_user_input_request(
     questions: &[codex_app_server_protocol::ToolRequestUserInputQuestion],
 ) -> String {
     use std::fmt::Write as _;
+    /// Mirrors `OTHER_OPTION_LABEL` / `OTHER_OPTION_DESCRIPTION` in
+    /// bottom_pane/request_user_input/mod.rs. Kept in sync by hand —
+    /// they're constants in that crate and not re-exported.
+    const OTHER_OPTION_LABEL: &str = "None of the above";
+    const OTHER_OPTION_DESCRIPTION: &str = "Optionally, add details in notes.";
+
     let mut msg = String::new();
     for (i, q) in questions.iter().enumerate() {
         if i > 0 {
@@ -291,6 +303,13 @@ pub fn format_user_input_request(
                     let _ = write!(&mut msg, " - {}", opt.description);
                 }
                 msg.push('\n');
+            }
+            if q.is_other {
+                let _ = writeln!(
+                    &mut msg,
+                    "{}. {OTHER_OPTION_LABEL} - {OTHER_OPTION_DESCRIPTION}",
+                    options.len() + 1
+                );
             }
             msg.push_str("[/OPTIONS]");
         }

@@ -467,16 +467,19 @@ impl ChatWidget {
         };
         self.notify(Notification::PlanModePrompt { title });
         // Capture what the Vicoa bridge needs before `ev` is consumed by
-        // bottom_pane. Item id is what the agent expects in the answer Op.
+        // bottom_pane. The id Op::UserInputAnswer expects is the TURN id —
+        // pop_user_input_request_for_turn keys the lookup off it. The local
+        // view does the same (request.turn_id.clone()). Get this wrong and
+        // the resolution silently fails with "Not available in TUI yet".
         let vicoa_dispatch = self
             .vicoa
             .as_ref()
-            .map(|_| (ev.item_id.clone(), ev.questions.clone()));
+            .map(|_| (ev.turn_id.clone(), ev.questions.clone()));
         self.bottom_pane.push_user_input_request(ev);
-        if let Some((item_id, questions)) = vicoa_dispatch
+        if let Some((turn_id, questions)) = vicoa_dispatch
             && let Some(vicoa) = self.vicoa.as_mut()
         {
-            vicoa.send_user_input_request(item_id, &questions);
+            vicoa.send_user_input_request(turn_id, &questions);
         }
         self.set_ambient_pet_notification(
             crate::pets::PetNotificationKind::Waiting,
