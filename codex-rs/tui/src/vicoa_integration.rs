@@ -174,12 +174,21 @@ impl VicoaBridge {
         pending: Arc<Mutex<VecDeque<(String, ApprovalKind)>>>,
     ) {
         info!("VicoaBridge: starting polling loop");
-        let log_client = client.clone();
+        // IMPORTANT: do NOT capture a `VicoaClient` clone in the closure.
+        // The closure lives inside the WS task spawned by start_polling
+        // and is only dropped when the task exits. Holding a client clone
+        // would keep the `Arc<Mutex<PollerState>>` alive — which means
+        // `PollerState::drop` (the canceller) would never fire when the
+        // outer bridge drops, the task would keep reading the socket,
+        // and a subsequent `/new` would end up with two WS listeners
+        // subscribed to the same session room (every message delivered
+        // twice). Capture just the log path instead so the cycle breaks.
+        let log_path = client.wrapper_log_path();
         client.start_polling(move |text: String| {
             // Always record the raw text we received before any routing
             // decisions, so post-mortem from `~/.vicoa/codex_wrapper/*.log`
             // can show exactly what the dashboard sent vs how we parsed it.
-            log_client.append_log(&format!(
+            codex_core::vicoa_client::append_to_wrapper_log(&log_path,&format!(
                 "[Bridge] WS reply received (len={}): {:?}\n",
                 text.len(),
                 text.chars().take(400).collect::<String>(),
@@ -198,14 +207,14 @@ impl VicoaBridge {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let value = control.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                log_client.append_log(&format!(
+                codex_core::vicoa_client::append_to_wrapper_log(&log_path,&format!(
                     "[Bridge] control message parsed: setting={setting:?} value_prefix={:?}\n",
                     value.chars().take(40).collect::<String>(),
                 ));
                 match (setting, value) {
                     ("persist_only", _) => {
                         // Summary line for the chat history; nothing to do.
-                        log_client.append_log("[Bridge] control: persist_only — ignored\n");
+                        codex_core::vicoa_client::append_to_wrapper_log(&log_path,"[Bridge] control: persist_only — ignored\n");
                         return;
                     }
                     ("ask_user_question", "cancel") => {
@@ -216,7 +225,7 @@ impl VicoaBridge {
                         }
                         // Interrupt the current turn — same end state as a
                         // local Ctrl-C on the request_user_input view.
-                        log_client.append_log(
+                        codex_core::vicoa_client::append_to_wrapper_log(&log_path,
                             "[Bridge] control: ask_user_question/cancel — interrupting turn\n",
                         );
                         app_event_tx.interrupt();
@@ -225,7 +234,7 @@ impl VicoaBridge {
                     ("ask_user_question", v) if v.starts_with("submit:") => {
                         let encoded = &v["submit:".len()..];
                         let Some(payload) = decode_ask_user_question_payload(encoded) else {
-                            log_client.append_log(
+                            codex_core::vicoa_client::append_to_wrapper_log(&log_path,
                                 "[Bridge] control: ask_user_question/submit — payload decode FAILED\n",
                             );
                             return;
@@ -239,7 +248,7 @@ impl VicoaBridge {
                             )) => {
                                 let response =
                                     build_structured_user_input_response(&payload, &questions);
-                                log_client.append_log(&format!(
+                                codex_core::vicoa_client::append_to_wrapper_log(&log_path,&format!(
                                     "[Bridge] control: dispatching user_input_answer (turn_id={turn_id}, item_id={item_id}, answers={})\n",
                                     response.answers.len(),
                                 ));
@@ -256,12 +265,12 @@ impl VicoaBridge {
                                     .send(AppEvent::DismissVicoaUserInput { call_id: item_id });
                             }
                             Some((id, other_kind)) => {
-                                log_client.append_log(&format!(
+                                codex_core::vicoa_client::append_to_wrapper_log(&log_path,&format!(
                                     "[Bridge] control: ask_user_question/submit but pending entry is {other_kind:?} (id={id}) — dropping\n",
                                 ));
                             }
                             None => {
-                                log_client.append_log(
+                                codex_core::vicoa_client::append_to_wrapper_log(&log_path,
                                     "[Bridge] control: ask_user_question/submit but pending queue is EMPTY — dropping\n",
                                 );
                             }
@@ -270,14 +279,14 @@ impl VicoaBridge {
                     }
                     _ => {
                         // Unknown control: ignore.
-                        log_client.append_log(&format!(
+                        codex_core::vicoa_client::append_to_wrapper_log(&log_path,&format!(
                             "[Bridge] control: unknown setting/value combo — ignored\n",
                         ));
                         return;
                     }
                 }
             }
-            log_client.append_log("[Bridge] No control JSON found in reply; falling through to label/approval matching\n");
+            codex_core::vicoa_client::append_to_wrapper_log(&log_path,"[Bridge] No control JSON found in reply; falling through to label/approval matching\n");
 
             // Pop the front pending entry (if any) and dispatch based on its
             // kind. The polling queue is FIFO, so whatever the agent asked

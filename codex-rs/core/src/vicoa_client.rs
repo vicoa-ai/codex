@@ -513,14 +513,29 @@ impl VicoaClient {
 
     /// Append a line to the per-session wrapper log file.
     pub fn append_log(&self, text: &str) {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.wrapper_log)
-        {
-            let _ = f.write_all(text.as_bytes());
-            let _ = f.flush();
-        }
+        append_to_wrapper_log(&self.wrapper_log, text);
+    }
+
+    /// Owned copy of the per-session wrapper log path, suitable for moving
+    /// into spawned tasks that need to write log entries WITHOUT holding a
+    /// `VicoaClient` clone (which would keep `PollerState`'s Arc alive and
+    /// defeat the Drop-on-cancel path).
+    pub fn wrapper_log_path(&self) -> PathBuf {
+        self.wrapper_log.clone()
+    }
+}
+
+/// Free-standing log appender — same behaviour as `VicoaClient::append_log`
+/// but doesn't require a `&VicoaClient`. Use this from spawned tasks /
+/// long-lived closures so they only carry a `PathBuf`, not a client clone.
+pub fn append_to_wrapper_log(path: &std::path::Path, text: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(text.as_bytes());
+        let _ = f.flush();
     }
 }
 
