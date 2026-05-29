@@ -155,26 +155,38 @@ impl VicoaBridge {
     ) {
         info!("VicoaBridge: starting polling loop");
         client.start_polling(move |text: String| {
-            if let Some(decision) = parse_approval_response(&text)
-                && let Ok(mut q) = pending.lock()
-                && let Some((_id, _kind)) = q.pop_front()
-            {
-                // Resolve the modal in UI; this will also send the op.
-                app_event_tx.send(AppEvent::ResolveApproval { decision });
-                return;
-            } else {
-                // Fallback: if an approval is pending but response text does not match
-                // a known option, treat it as a rejection (Abort).
-                if let Ok(mut q) = pending.lock()
-                    && let Some((_id, _kind)) = q.pop_front()
-                {
+            // Resolution rules (mirrors vicoa.claude_code._process_queued_message):
+            // - Yes/Always/No labels (or "1"/"2"/"3", case-insensitive) when an
+            //   approval is pending → resolve the modal with the matched decision.
+            // - Free-form text when an approval is pending → Abort the modal AND
+            //   forward the text as a fresh user message (don't drop the user's
+            //   instructions). Python wrapper does Esc-then-forward; the Rust
+            //   path achieves the same effect by sending Abort, which cancels
+            //   the current turn, then submitting the text as the next turn.
+            // - Anything else → submit as a normal user turn.
+            let pending_decision = parse_approval_response(&text);
+            let pending_kind = pending.lock().ok().and_then(|mut q| q.pop_front());
+            match (pending_decision, pending_kind) {
+                (Some(decision), Some(_)) => {
+                    app_event_tx.send(AppEvent::ResolveApproval { decision });
+                    return;
+                }
+                (None, Some(_)) => {
+                    // Free-form reply with a pending approval: abort the modal
+                    // first so Codex stops the current turn, then submit the
+                    // text so the user's instructions reach the model.
                     app_event_tx.send(AppEvent::ResolveApproval {
                         decision: codex_protocol::protocol::ReviewDecision::Abort,
                     });
-                    return;
+                    // fall through to submit text below
+                }
+                (Some(_), None) | (None, None) => {
+                    // Either a Yes/No-shaped reply with no modal up (treat as
+                    // fresh user input) or genuinely free-form text — submit
+                    // it as a normal user turn below.
                 }
             }
-            // Submit as a normal user turn so latest ChatWidget builds a proper Op::UserTurn.
+            // Submit as a normal user turn so the latest ChatWidget builds a proper Op::UserTurn.
             app_event_tx.send(AppEvent::SubmitVicoaRemoteMessage {
                 text,
                 collaboration_mode: CollaborationModeMask {
