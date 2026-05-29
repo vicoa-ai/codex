@@ -49,6 +49,28 @@ struct PollerState {
     handle: Option<JoinHandle<()>>,
 }
 
+impl Drop for PollerState {
+    /// Cancel the spawned WS task when the last `VicoaClient` clone drops.
+    ///
+    /// `start_polling` spawns a detached tokio task and stores a clone of
+    /// the `CancellationToken` here. Dropping a `CancellationToken` does
+    /// NOT cancel its child tokens (see tokio-util docs), so without this
+    /// Drop the WS task would outlive the client — observed when codex
+    /// runs `/new`: the previous `ChatWidget` (and its bridge → client →
+    /// poller) drops, the new `ChatWidget` opens a fresh WS, and now two
+    /// WS clients are subscribed to the same session room. The orphaned
+    /// task keeps dispatching delivered messages through the shared
+    /// `AppEventSender`, so every user message arriving at the chatwidget
+    /// shows up twice.
+    fn drop(&mut self) {
+        if let Some(token) = self.cancel.take() {
+            token.cancel();
+        }
+        // `handle` is just dropped — the task observes the cancellation on
+        // its next select arm and exits the WS loop cleanly.
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct AgentMessageRequest<'a> {
     agent_instance_id: &'a str,
