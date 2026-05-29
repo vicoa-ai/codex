@@ -168,7 +168,17 @@ impl VicoaBridge {
         pending: Arc<Mutex<VecDeque<(String, ApprovalKind)>>>,
     ) {
         info!("VicoaBridge: starting polling loop");
+        let log_client = client.clone();
         client.start_polling(move |text: String| {
+            // Always record the raw text we received before any routing
+            // decisions, so post-mortem from `~/.vicoa/codex_wrapper/*.log`
+            // can show exactly what the dashboard sent vs how we parsed it.
+            log_client.append_log(&format!(
+                "[Bridge] WS reply received (len={}): {:?}\n",
+                text.len(),
+                text.chars().take(400).collect::<String>(),
+            ));
+
             // Structured submissions from the dashboard arrive as control
             // messages — a human-readable line followed by an embedded
             // `{"type":"control",...}` JSON object. The Flutter app uses
@@ -182,9 +192,14 @@ impl VicoaBridge {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let value = control.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                log_client.append_log(&format!(
+                    "[Bridge] control message parsed: setting={setting:?} value_prefix={:?}\n",
+                    value.chars().take(40).collect::<String>(),
+                ));
                 match (setting, value) {
                     ("persist_only", _) => {
                         // Summary line for the chat history; nothing to do.
+                        log_client.append_log("[Bridge] control: persist_only — ignored\n");
                         return;
                     }
                     ("ask_user_question", "cancel") => {
@@ -195,32 +210,55 @@ impl VicoaBridge {
                         }
                         // Interrupt the current turn — same end state as a
                         // local Ctrl-C on the request_user_input view.
+                        log_client.append_log(
+                            "[Bridge] control: ask_user_question/cancel — interrupting turn\n",
+                        );
                         app_event_tx.interrupt();
                         return;
                     }
                     ("ask_user_question", v) if v.starts_with("submit:") => {
                         let encoded = &v["submit:".len()..];
                         let Some(payload) = decode_ask_user_question_payload(encoded) else {
-                            debug!("Vicoa: failed to decode ask_user_question submit payload");
+                            log_client.append_log(
+                                "[Bridge] control: ask_user_question/submit — payload decode FAILED\n",
+                            );
                             return;
                         };
                         let pending_entry =
                             pending.lock().ok().and_then(|mut q| q.pop_front());
-                        if let Some((turn_id, ApprovalKind::UserInput { questions })) =
-                            pending_entry
-                        {
-                            let response =
-                                build_structured_user_input_response(&payload, &questions);
-                            app_event_tx.user_input_answer(turn_id, response);
+                        match pending_entry {
+                            Some((turn_id, ApprovalKind::UserInput { questions })) => {
+                                let response =
+                                    build_structured_user_input_response(&payload, &questions);
+                                log_client.append_log(&format!(
+                                    "[Bridge] control: dispatching user_input_answer (turn_id={turn_id}, answers={})\n",
+                                    response.answers.len(),
+                                ));
+                                app_event_tx.user_input_answer(turn_id, response);
+                            }
+                            Some((id, other_kind)) => {
+                                log_client.append_log(&format!(
+                                    "[Bridge] control: ask_user_question/submit but pending entry is {other_kind:?} (id={id}) — dropping\n",
+                                ));
+                            }
+                            None => {
+                                log_client.append_log(
+                                    "[Bridge] control: ask_user_question/submit but pending queue is EMPTY — dropping\n",
+                                );
+                            }
                         }
                         return;
                     }
                     _ => {
                         // Unknown control: ignore.
+                        log_client.append_log(&format!(
+                            "[Bridge] control: unknown setting/value combo — ignored\n",
+                        ));
                         return;
                     }
                 }
             }
+            log_client.append_log("[Bridge] No control JSON found in reply; falling through to label/approval matching\n");
 
             // Pop the front pending entry (if any) and dispatch based on its
             // kind. The polling queue is FIFO, so whatever the agent asked

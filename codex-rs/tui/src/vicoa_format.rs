@@ -335,29 +335,28 @@ pub fn build_user_input_metadata(
 }
 
 /// Format an agent request_user_input event (codex's AskUserQuestion analog)
-/// as a markdown prompt for Vicoa.
+/// as the markdown body that accompanies the structured
+/// `message_metadata.ask_user_question` payload built by
+/// `build_user_input_metadata`.
 ///
-/// One question becomes a single `**header**` line, the question body, and
-/// an `[OPTIONS]` block (only if the question has a fixed option list).
-/// Multiple questions are separated by `---` rules. Secret questions get
-/// an inline hint so the dashboard knows to render a masked input — the
-/// actual handling is dashboard-side; the wire format is unchanged.
+/// Body only: header + question text + a hint for secret questions.
 ///
-/// When `is_other` is set on a question that has options, we append a
-/// synthetic "None of the above" row to mirror the codex TUI which adds
-/// the same option automatically. The dashboard's reply with that label
-/// (or its index) is decoded back into the same string the local view
-/// would send.
+/// The options list deliberately is NOT rendered here. Dashboards that
+/// understand the structured metadata render their own panel with label /
+/// description / multi-select / "Type something" affordances, so a parallel
+/// `[OPTIONS]` block double-rendered as a separate set of clickable rows,
+/// and clicks on those rows were sending back plain labels instead of the
+/// structured submit envelope — which then fell through the bridge as a
+/// normal user message. Dropping the markdown options eliminates the
+/// duplicate UI and funnels all responses through the structured path.
+///
+/// (Codex hosted dashboards always have the structured handler. If we
+/// later need to support a UI that can't parse the metadata, we can
+/// resurrect a CLI-style options block behind a feature flag.)
 pub fn format_user_input_request(
     questions: &[codex_app_server_protocol::ToolRequestUserInputQuestion],
 ) -> String {
     use std::fmt::Write as _;
-    /// Mirrors `OTHER_OPTION_LABEL` / `OTHER_OPTION_DESCRIPTION` in
-    /// bottom_pane/request_user_input/mod.rs. Kept in sync by hand —
-    /// they're constants in that crate and not re-exported.
-    const OTHER_OPTION_LABEL: &str = "None of the above";
-    const OTHER_OPTION_DESCRIPTION: &str = "Optionally, add details in notes.";
-
     let mut msg = String::new();
     for (i, q) in questions.iter().enumerate() {
         if i > 0 {
@@ -369,26 +368,6 @@ pub fn format_user_input_request(
         msg.push_str(&q.question);
         if q.is_secret {
             msg.push_str("\n\n_(Codex is asking for a secret value; the dashboard will mask your reply.)_");
-        }
-        if let Some(options) = &q.options
-            && !options.is_empty()
-        {
-            msg.push_str("\n\n[OPTIONS]\n");
-            for (j, opt) in options.iter().enumerate() {
-                let _ = write!(&mut msg, "{}. {}", j + 1, opt.label);
-                if !opt.description.is_empty() {
-                    let _ = write!(&mut msg, " - {}", opt.description);
-                }
-                msg.push('\n');
-            }
-            if q.is_other {
-                let _ = writeln!(
-                    &mut msg,
-                    "{}. {OTHER_OPTION_LABEL} - {OTHER_OPTION_DESCRIPTION}",
-                    options.len() + 1
-                );
-            }
-            msg.push_str("[/OPTIONS]");
         }
     }
     msg
