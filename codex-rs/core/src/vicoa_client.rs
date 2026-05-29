@@ -59,6 +59,10 @@ struct AgentMessageRequest<'a> {
     agent_type: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     git_diff: Option<&'a str>,
+    /// Opaque side-channel metadata stored with the message. The dashboard
+    /// reads this to render structured panels (e.g. `ask_user_question`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_metadata: Option<&'a JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     send_push: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +254,20 @@ impl VicoaClient {
         content: &str,
         requires_user_input: bool,
     ) -> codex_protocol::error::Result<String> {
+        self.send_agent_message_with_metadata(content, requires_user_input, None)
+            .await
+    }
+
+    /// Like `send_agent_message`, but also writes opaque side-channel JSON to
+    /// the message's `message_metadata` field. The dashboard reads this for
+    /// structured panels (e.g. `ask_user_question`) — backend stores it
+    /// verbatim, agents never see it.
+    pub async fn send_agent_message_with_metadata(
+        &self,
+        content: &str,
+        requires_user_input: bool,
+        message_metadata: Option<&JsonValue>,
+    ) -> codex_protocol::error::Result<String> {
         debug!(content_len = content.len(), requires_user_input, session_id = %self.session_id, "Vicoa send_agent_message: begin");
         // Compute git diff if changed; include when present.
         let git_diff = if let Some(g) = &self.git {
@@ -268,6 +286,7 @@ impl VicoaClient {
             requires_user_input,
             agent_type: Some("codex"),
             git_diff: git_diff.as_deref(),
+            message_metadata,
             send_push: None,
             send_email: None,
             send_sms: None,

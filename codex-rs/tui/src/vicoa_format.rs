@@ -257,6 +257,83 @@ pub fn format_patch_approval_request(
     approval_msg
 }
 
+/// Build the `message_metadata.ask_user_question` JSON payload the Vicoa
+/// dashboard reads to render its structured AskUserQuestion panel
+/// (label + description rows, "Type something" free-form fallback,
+/// per-question tabs).
+///
+/// Shape (mirrors `parseAskUserQuestionPayload` in the Flutter app at
+/// vicoa-app/lib/pages/agent_chat/components/ask_user_question_panel.dart
+/// and `build_ask_question_metadata` in
+/// vicoa-backend/src/integrations/cli_wrappers/claude_code/messaging/
+/// ask_question.py):
+///
+/// ```json
+/// {
+///   "ask_user_question": {
+///     "tool_use_id": "<uuid>",
+///     "questions": [
+///       {
+///         "question": "...",
+///         "header": "...",
+///         "multi_select": false,
+///         "options": [{"label": "...", "description": "..."}]
+///       }
+///     ]
+///   }
+/// }
+/// ```
+///
+/// The dashboard reply is a structured `submit` control message keyed by
+/// option_index — the bridge decodes that without depending on the
+/// markdown form of the question.
+pub fn build_user_input_metadata(
+    questions: &[codex_app_server_protocol::ToolRequestUserInputQuestion],
+) -> serde_json::Value {
+    /// Mirror of OTHER_OPTION_LABEL / OTHER_OPTION_DESCRIPTION in
+    /// bottom_pane/request_user_input/mod.rs — see format_user_input_request.
+    const OTHER_OPTION_LABEL: &str = "None of the above";
+    const OTHER_OPTION_DESCRIPTION: &str = "Optionally, add details in notes.";
+
+    let questions_json: Vec<serde_json::Value> = questions
+        .iter()
+        .map(|q| {
+            let mut options_json: Vec<serde_json::Value> = q
+                .options
+                .as_ref()
+                .map(|opts| {
+                    opts.iter()
+                        .map(|opt| {
+                            serde_json::json!({
+                                "label": opt.label,
+                                "description": opt.description,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if q.is_other && !options_json.is_empty() {
+                options_json.push(serde_json::json!({
+                    "label": OTHER_OPTION_LABEL,
+                    "description": OTHER_OPTION_DESCRIPTION,
+                }));
+            }
+            serde_json::json!({
+                "question": q.question,
+                "header": q.header,
+                "multi_select": false,
+                "options": options_json,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "ask_user_question": {
+            "tool_use_id": uuid::Uuid::new_v4().to_string(),
+            "questions": questions_json,
+        }
+    })
+}
+
 /// Format an agent request_user_input event (codex's AskUserQuestion analog)
 /// as a markdown prompt for Vicoa.
 ///

@@ -169,6 +169,59 @@ impl VicoaBridge {
     ) {
         info!("VicoaBridge: starting polling loop");
         client.start_polling(move |text: String| {
+            // Structured submissions from the dashboard arrive as control
+            // messages — a human-readable line followed by an embedded
+            // `{"type":"control",...}` JSON object. The Flutter app uses
+            // this path for AskUserQuestion submit/cancel (carrying the
+            // option_index payload) and for `persist_only` summary lines
+            // that should not be forwarded to Codex.
+            if let Some(control) = parse_control_message(&text) {
+                let setting = control
+                    .get("setting")
+                    .or_else(|| control.get("action"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let value = control.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                match (setting, value) {
+                    ("persist_only", _) => {
+                        // Summary line for the chat history; nothing to do.
+                        return;
+                    }
+                    ("ask_user_question", "cancel") => {
+                        if let Ok(mut q) = pending.lock() {
+                            // Drop the matching pending entry so the next
+                            // reply doesn't try to resolve a closed modal.
+                            q.pop_front();
+                        }
+                        // Interrupt the current turn — same end state as a
+                        // local Ctrl-C on the request_user_input view.
+                        app_event_tx.interrupt();
+                        return;
+                    }
+                    ("ask_user_question", v) if v.starts_with("submit:") => {
+                        let encoded = &v["submit:".len()..];
+                        let Some(payload) = decode_ask_user_question_payload(encoded) else {
+                            debug!("Vicoa: failed to decode ask_user_question submit payload");
+                            return;
+                        };
+                        let pending_entry =
+                            pending.lock().ok().and_then(|mut q| q.pop_front());
+                        if let Some((turn_id, ApprovalKind::UserInput { questions })) =
+                            pending_entry
+                        {
+                            let response =
+                                build_structured_user_input_response(&payload, &questions);
+                            app_event_tx.user_input_answer(turn_id, response);
+                        }
+                        return;
+                    }
+                    _ => {
+                        // Unknown control: ignore.
+                        return;
+                    }
+                }
+            }
+
             // Pop the front pending entry (if any) and dispatch based on its
             // kind. The polling queue is FIFO, so whatever the agent asked
             // for last is what the dashboard reply is answering.
@@ -343,12 +396,21 @@ impl VicoaBridge {
         questions: &[ToolRequestUserInputQuestion],
     ) {
         let prompt = crate::vicoa_format::format_user_input_request(questions);
+        let metadata = crate::vicoa_format::build_user_input_metadata(questions);
         let questions = questions.to_vec();
         let client = self.client.clone();
         let app_event_tx = self.app_event_tx.clone();
         let pending = self.pending.clone();
         tokio::spawn(async move {
-            if let Ok(id) = client.send_agent_message(&prompt, true).await {
+            // Send the structured `message_metadata.ask_user_question`
+            // alongside the markdown prompt. Dashboards that understand the
+            // metadata render the structured panel and submit a control
+            // message; older clients see the markdown options block and
+            // can still reply with a label/index.
+            if let Ok(id) = client
+                .send_agent_message_with_metadata(&prompt, true, Some(&metadata))
+                .await
+            {
                 client.set_last_read_message_id(id);
                 client.append_log(&format!(
                     "Sent user_input request - Turn ID: {turn_id}, Questions: {}\n",
@@ -520,6 +582,117 @@ fn strip_leading_number_prefix(text: &str) -> Option<&str> {
         Some(&text[i + 2..])
     } else {
         None
+    }
+}
+
+/// Find an embedded `{"type":"control",...}` JSON object in the dashboard
+/// reply and parse it. Mirrors `CONTROL_JSON_PATTERN` /
+/// `_parse_control_json` in the Python Claude wrapper. The Flutter app
+/// prepends a human-readable line ("Submit AskUserQuestion answers.")
+/// then attaches the control JSON, so we search rather than parse the
+/// whole string as JSON.
+///
+/// Returns `Some(value)` only for objects that actually carry a
+/// `type: "control"` key; everything else is treated as plain text.
+fn parse_control_message(text: &str) -> Option<serde_json::Value> {
+    static CONTROL_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let re = CONTROL_RE.get_or_init(|| {
+        regex_lite::Regex::new(r#"\{[^}]*"type"\s*:\s*"control"[^}]*\}"#)
+            .expect("control regex compiles")
+    });
+    let m = re.find(text)?;
+    let value: serde_json::Value = serde_json::from_str(m.as_str()).ok()?;
+    if value.get("type").and_then(|v| v.as_str()) == Some("control") {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Decode the base64url-without-padding `submit:<payload>` value the
+/// dashboard sends and parse it as JSON. The Flutter app calls
+/// `base64UrlEncode(...).replaceAll('=', '')` — the matching Rust decode
+/// is `URL_SAFE_NO_PAD`.
+fn decode_ask_user_question_payload(encoded: &str) -> Option<serde_json::Value> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    serde_json::from_str(text).ok()
+}
+
+/// Decode the structured Flutter submit payload into a
+/// `ToolRequestUserInputResponse`. The dashboard sends per-question entries
+/// in `payload.answers[]` keyed by position; each is either
+/// `{"mode": "option", "option_index"|"option_indexes": …}` or
+/// `{"mode": "text", "text": "…"}`. We map indexes back to option labels
+/// (mirroring what the local TUI submits) and fall through to whatever
+/// text the user typed for free-form questions.
+fn build_structured_user_input_response(
+    payload: &serde_json::Value,
+    questions: &[ToolRequestUserInputQuestion],
+) -> ToolRequestUserInputResponse {
+    let answers_array = payload.get("answers").and_then(|v| v.as_array());
+    let mut answers_map: HashMap<String, ToolRequestUserInputAnswer> = HashMap::new();
+    for (idx, question) in questions.iter().enumerate() {
+        let answer_strings = answers_array
+            .and_then(|arr| arr.get(idx))
+            .map(|av| decode_single_structured_answer(av, question))
+            .unwrap_or_else(|| vec![String::new()]);
+        answers_map.insert(
+            question.id.clone(),
+            ToolRequestUserInputAnswer {
+                answers: answer_strings,
+            },
+        );
+    }
+    ToolRequestUserInputResponse {
+        answers: answers_map,
+    }
+}
+
+/// Per-question decoder for `build_structured_user_input_response`. Handles
+/// option (single + multi) and text modes. Out-of-range indexes fall back
+/// to an empty string rather than panicking.
+fn decode_single_structured_answer(
+    av: &serde_json::Value,
+    question: &ToolRequestUserInputQuestion,
+) -> Vec<String> {
+    let mode = av.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    match mode {
+        "text" => vec![
+            av.get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        ],
+        "option" => {
+            let options = question.options.as_deref().unwrap_or(&[]);
+            let label_for = |idx: usize| -> String {
+                if let Some(opt) = options.get(idx) {
+                    opt.label.clone()
+                } else if question.is_other && idx == options.len() {
+                    OTHER_OPTION_LABEL.to_string()
+                } else {
+                    String::new()
+                }
+            };
+            if let Some(arr) = av.get("option_indexes").and_then(|v| v.as_array()) {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().map(|n| n as usize))
+                    .map(label_for)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else if let Some(idx) =
+                av.get("option_index").and_then(|v| v.as_u64()).map(|n| n as usize)
+            {
+                vec![label_for(idx)]
+            } else {
+                vec![String::new()]
+            }
+        }
+        _ => vec![String::new()],
     }
 }
 
