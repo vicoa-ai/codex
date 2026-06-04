@@ -342,6 +342,16 @@ impl App {
                 );
                 tui.frame_requester().schedule_frame();
             }
+            AppEvent::VicoaSessionConfigChanged(delta) => {
+                // Bridge parser arm dispatched OverrideTurnContext for a
+                // model / reasoning_effort change. Forward the same delta
+                // to the bridge so it PATCHes session_config and mobile
+                // sees the new value. Permission_mode goes through
+                // UpdateAskForApprovalPolicy instead (single source of
+                // truth covering both bridge-initiated and local
+                // /permissions changes).
+                self.chat_widget.vicoa_notify_session_config_changed(delta);
+            }
             AppEvent::AppendMessageHistoryEntry { thread_id, text } => {
                 self.append_message_history_entry(thread_id, text);
             }
@@ -783,13 +793,28 @@ impl App {
                 self.on_update_reasoning_effort(effort);
                 self.sync_active_thread_reasoning_setting(app_server, effort)
                     .await;
+                // PATCH session_config so mobile sees the new effort. Fires
+                // for both local /model picker (effort-only changes) and
+                // bridge-initiated OverrideTurnContext (via VicoaSessionConfigChanged
+                // dedup already runs in patch_agent_instance_session_config).
+                if let Some(e) = effort {
+                    self.chat_widget.vicoa_notify_session_config_changed(
+                        serde_json::json!({ "agent": "codex", "reasoning_effort": e.to_string() }),
+                    );
+                }
             }
             AppEvent::UpdateModel(model) => {
                 self.chat_widget.set_model(&model);
-                self.sync_active_thread_model_setting(app_server, model)
+                self.sync_active_thread_model_setting(app_server, model.clone())
                     .await;
                 self.sync_active_thread_service_tier_to_cached_session()
                     .await;
+                // PATCH session_config — model-only updates land here (not
+                // through PersistModelSelection). Without this the mobile
+                // pill stays stale until the next picker confirm cycle.
+                self.chat_widget.vicoa_notify_session_config_changed(
+                    serde_json::json!({ "agent": "codex", "model": model }),
+                );
             }
             AppEvent::UpdatePersonality(personality) => {
                 self.on_update_personality(personality);
@@ -1334,6 +1359,20 @@ impl App {
                             message.push_str(label);
                         }
                         self.chat_widget.add_info_message(message, /*hint*/ None);
+                        // PATCH session_config so mobile sees the local
+                        // /model picker change. Effort is included only if
+                        // the user picked one (None means "use model default").
+                        // Include `agent: "codex"` so a row whose previous
+                        // session_config was NULL gets a complete identity
+                        // (otherwise mobile's SessionConfig.fromJson defaults
+                        // missing agent to "claude").
+                        let mut delta =
+                            serde_json::json!({ "agent": "codex", "model": model });
+                        if let Some(e) = effort {
+                            delta["reasoning_effort"] =
+                                serde_json::Value::String(e.to_string());
+                        }
+                        self.chat_widget.vicoa_notify_session_config_changed(delta);
                     }
                     Err(err) => {
                         tracing::error!(
@@ -1502,6 +1541,21 @@ impl App {
                 self.chat_widget.set_approval_policy(approval_policy);
                 self.sync_active_thread_permission_settings_to_cached_session()
                     .await;
+                // PATCH session_config so mobile sees the new permission_mode.
+                // Reverse-map AskForApproval → vicoa bundled slug; unknown
+                // policies (Granular, OnFailure) skip the PATCH — mobile pill
+                // keeps showing the last-known catalog value.
+                let vicoa_slug = match approval_policy {
+                    AskForApproval::UnlessTrusted => Some("plan"),
+                    AskForApproval::OnRequest => Some("default"),
+                    AskForApproval::Never => Some("bypassPermissions"),
+                    _ => None,
+                };
+                if let Some(slug) = vicoa_slug {
+                    self.chat_widget.vicoa_notify_session_config_changed(
+                        serde_json::json!({ "agent": "codex", "permission_mode": slug }),
+                    );
+                }
             }
             AppEvent::UpdateActivePermissionProfile(active_permission_profile) => {
                 let mut config = self.config.clone();

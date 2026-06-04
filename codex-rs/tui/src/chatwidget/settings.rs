@@ -4,6 +4,16 @@ use super::*;
 use crate::app_event::AppEvent;
 
 impl ChatWidget {
+    /// Forward a session_config PATCH to the Vicoa bridge (if enabled).
+    /// Called from `app/event_dispatch.rs` after a model / reasoning_effort
+    /// / approval_policy change is applied so mobile sees the new state.
+    /// No-op when the bridge isn't enabled (VICOA_API_KEY unset).
+    pub(crate) fn vicoa_notify_session_config_changed(&self, delta: serde_json::Value) {
+        if let Some(bridge) = self.vicoa.as_ref() {
+            bridge.notify_session_config_changed(delta);
+        }
+    }
+
     /// Set the approval policy in the widget's config copy.
     pub(crate) fn set_approval_policy(&mut self, policy: AskForApproval) {
         if let Err(err) = self

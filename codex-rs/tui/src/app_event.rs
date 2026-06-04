@@ -246,6 +246,13 @@ pub(crate) enum AppEvent {
         call_id: String,
     },
 
+    /// PATCH session_config on the agent_instances row so mobile sees the
+    /// new state. Fired by both the Vicoa bridge (after dispatching a
+    /// model/effort/permission control verb) and by local TUI handlers
+    /// after a `/model` or `/permissions` change. The payload is a partial
+    /// session_config dict — see VicoaBridge::notify_session_config_changed.
+    VicoaSessionConfigChanged(serde_json::Value),
+
     /// Approve one retry of a recent auto-review denial selected in the TUI.
     ApproveRecentAutoReviewDenial {
         thread_id: ThreadId,

@@ -357,6 +357,46 @@ impl VicoaClient {
         Ok(parsed.message_id)
     }
 
+    /// PATCH agent_instances row with a partial session_config update.
+    ///
+    /// Mirrors `vicoa.sdk.client.VicoaClient.patch_agent_instance(session_config=...)`.
+    /// Sends `PATCH /api/v1/agent-instances/<id>` with body
+    /// `{"session_config": <partial dict>}`. The server merges into the
+    /// existing JSONB column key-by-key so callers only send the fields
+    /// that changed. Used by `VicoaBridge::notify_session_config_changed`
+    /// after a per-action handler in `app/event_dispatch.rs` applies a
+    /// model / effort / approval-policy change (regardless of source —
+    /// dashboard bridge or local `/model` / `/permissions`).
+    pub async fn patch_agent_instance_session_config(
+        &self,
+        session_config: serde_json::Value,
+    ) -> codex_protocol::error::Result<()> {
+        let url = self.url(&format!("/api/v1/agent-instances/{}", self.session_id));
+        info!(url = %url, "Vicoa patch_agent_instance: PATCH");
+        self.append_log(&format!(
+            "--- PATCH AGENT INSTANCE ---\nTime: {}\nURL: {}\nsession_config: {}\n\n",
+            chrono::Utc::now().to_rfc3339(),
+            url,
+            session_config,
+        ));
+        let body = serde_json::json!({ "session_config": session_config });
+        let resp = self
+            .auth(self.http.patch(url))
+            .json(&body)
+            .send()
+            .await
+            .map_err(Self::map_reqwest_error)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            error!(status = %status, body = %text, "patch_agent_instance: error");
+            self.append_log(&format!("Response Status: {status}\nBody: {text}\n\n"));
+            return Err(Self::unexpected_status(status, text));
+        }
+        self.append_log("\u{2713} PATCH agent_instance successful\n\n");
+        Ok(())
+    }
+
     /// Request user input for the last recorded agent message id.
     pub async fn request_user_input_for_last_message(&self) -> codex_protocol::error::Result<()> {
         let last_id = self

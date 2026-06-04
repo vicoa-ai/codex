@@ -1,14 +1,18 @@
+use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ToolRequestUserInputAnswer;
 use codex_app_server_protocol::ToolRequestUserInputQuestion;
 use codex_app_server_protocol::ToolRequestUserInputResponse;
 use codex_core::vicoa_client::VicoaClient;
 use codex_protocol::config_types::CollaborationModeMask;
+use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::app_command::AppCommand;
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
 use tracing::debug;
@@ -158,6 +162,31 @@ impl VicoaBridge {
         self.client.cancel_polling();
     }
 
+    /// PATCH `session_config` after a per-action handler in
+    /// `app/event_dispatch.rs` has applied a model / reasoning_effort /
+    /// approval_policy change. Source-agnostic: same hook fires whether the
+    /// change originated from the dashboard bridge or from a local `/model`
+    /// / `/permissions` slash command. Fire-and-forget; PATCH failures only
+    /// affect the mobile pill briefly until the next state diff catches up.
+    ///
+    /// `delta` is a JSON object with one or more of:
+    /// `{"model": "...", "reasoning_effort": "...", "permission_mode": "..."}`
+    /// — keys absent from `delta` are not modified server-side (the row's
+    /// JSONB column merges field-by-field, mirroring
+    /// `vicoa.sdk.client.patch_agent_instance(session_config=...)`).
+    pub fn notify_session_config_changed(&self, delta: serde_json::Value) {
+        info!(?delta, "VicoaBridge.notify_session_config_changed");
+        self.client.append_log(&format!(
+            "[Bridge] notify_session_config_changed: {delta}\n"
+        ));
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(e) = client.patch_agent_instance_session_config(delta).await {
+                debug!(error = ?e, "patch session_config failed (non-fatal)");
+            }
+        });
+    }
+
     /// Mirror a local user message to Vicoa as a USER message, marking it as read.
     pub fn on_local_user_message(&self, text: String) {
         info!(len = text.len(), "VicoaBridge.on_local_user_message");
@@ -247,6 +276,110 @@ impl VicoaBridge {
                             "[Bridge] control: ask_user_question/cancel — interrupting turn\n",
                         );
                         app_event_tx.interrupt();
+                        return;
+                    }
+                    ("model", v) if !v.is_empty() => {
+                        // Dashboard model toggle: dispatch OverrideTurnContext
+                        // (the change takes effect on the next turn) and
+                        // optimistically PATCH session_config so mobile sees
+                        // the new value immediately. PATCH is fire-and-forget;
+                        // if the agent later rejects the model, JSONLMonitor's
+                        // canonical model field on the next assistant reply
+                        // self-heals (plan §"Failure handling for Claude TUI").
+                        codex_core::vicoa_client::append_to_wrapper_log(
+                            &log_path,
+                            &format!(
+                                "[Bridge] control: model — dispatching OverrideTurnContext model={v:?}\n"
+                            ),
+                        );
+                        app_event_tx.send(AppEvent::CodexOp(
+                            AppCommand::override_turn_context(
+                                /*cwd*/ None,
+                                /*approval_policy*/ None,
+                                /*approvals_reviewer*/ None,
+                                /*permission_profile*/ None,
+                                /*active_permission_profile*/ None,
+                                /*windows_sandbox_level*/ None,
+                                /*model*/ Some(v.to_string()),
+                                /*effort*/ None,
+                                /*summary*/ None,
+                                /*service_tier*/ None,
+                                /*collaboration_mode*/ None,
+                                /*personality*/ None,
+                            ),
+                        ));
+                        app_event_tx.send(AppEvent::VicoaSessionConfigChanged(
+                            serde_json::json!({ "agent": "codex", "model": v }),
+                        ));
+                        return;
+                    }
+                    ("effort", v) if !v.is_empty() => {
+                        // Dashboard reasoning_effort toggle. Catalog slugs map
+                        // 1:1 to ReasoningEffort's lowercase serde repr
+                        // (low/medium/high/xhigh). Unknown slugs are dropped
+                        // — the dashboard's catalog should always send valid.
+                        let Ok(parsed) = ReasoningEffortConfig::from_str(v) else {
+                            codex_core::vicoa_client::append_to_wrapper_log(
+                                &log_path,
+                                &format!(
+                                    "[Bridge] control: effort — invalid slug {v:?}, ignored\n"
+                                ),
+                            );
+                            return;
+                        };
+                        codex_core::vicoa_client::append_to_wrapper_log(
+                            &log_path,
+                            &format!(
+                                "[Bridge] control: effort — dispatching OverrideTurnContext effort={parsed:?}\n"
+                            ),
+                        );
+                        app_event_tx.send(AppEvent::CodexOp(
+                            AppCommand::override_turn_context(
+                                /*cwd*/ None,
+                                /*approval_policy*/ None,
+                                /*approvals_reviewer*/ None,
+                                /*permission_profile*/ None,
+                                /*active_permission_profile*/ None,
+                                /*windows_sandbox_level*/ None,
+                                /*model*/ None,
+                                // effort: Option<Option<ReasoningEffortConfig>>
+                                // outer Some = "change this field", inner Some = new value
+                                /*effort*/ Some(Some(parsed)),
+                                /*summary*/ None,
+                                /*service_tier*/ None,
+                                /*collaboration_mode*/ None,
+                                /*personality*/ None,
+                            ),
+                        ));
+                        app_event_tx.send(AppEvent::VicoaSessionConfigChanged(
+                            serde_json::json!({ "agent": "codex", "reasoning_effort": v }),
+                        ));
+                        return;
+                    }
+                    ("permission_mode", v) if !v.is_empty() => {
+                        // Map vicoa's bundled slug to AskForApproval. The
+                        // sandbox + collab parts of the spawn-time bundle
+                        // (headless/codex/permission_translate.py) aren't
+                        // representable via Op::OverrideTurnContext — only
+                        // approval_policy fires mid-session. Practical UX:
+                        // "plan" → untrusted (writes still prompt for
+                        // approval); "default" → on-request; "bypass" → never.
+                        let Some(policy) = permission_mode_to_policy(v) else {
+                            codex_core::vicoa_client::append_to_wrapper_log(
+                                &log_path,
+                                &format!(
+                                    "[Bridge] control: permission_mode unknown slug {v:?}, ignored\n"
+                                ),
+                            );
+                            return;
+                        };
+                        codex_core::vicoa_client::append_to_wrapper_log(
+                            &log_path,
+                            &format!(
+                                "[Bridge] control: permission_mode {v:?} -> AskForApproval={policy:?}\n"
+                            ),
+                        );
+                        app_event_tx.send(AppEvent::UpdateAskForApprovalPolicy(policy));
                         return;
                     }
                     ("ask_user_question", v) if v.starts_with("submit:") => {
@@ -835,11 +968,54 @@ fn parse_approval_response(message: &str) -> Option<codex_protocol::protocol::Re
     }
 }
 
+/// Map vicoa's bundled `permission_mode` slug to the single AskForApproval
+/// value the bridge can dispatch mid-session via
+/// `AppEvent::UpdateAskForApprovalPolicy`. The sandbox + collab parts of
+/// the spawn-time bundle (see headless/codex/permission_translate.py) are
+/// NOT applied — only approval_policy. See
+/// plans/inprogress/mid-session-mode-switching.md §"Bridge mapping" for
+/// the full rationale.
+fn permission_mode_to_policy(slug: &str) -> Option<AskForApproval> {
+    match slug {
+        "plan" => Some(AskForApproval::UnlessTrusted),
+        "default" => Some(AskForApproval::OnRequest),
+        "bypassPermissions" => Some(AskForApproval::Never),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_approval_response;
+    use super::permission_mode_to_policy;
+    use codex_app_server_protocol::AskForApproval;
     use codex_protocol::protocol::ReviewDecision;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn permission_mode_to_policy_maps_known_slugs() {
+        assert_eq!(
+            permission_mode_to_policy("plan"),
+            Some(AskForApproval::UnlessTrusted)
+        );
+        assert_eq!(
+            permission_mode_to_policy("default"),
+            Some(AskForApproval::OnRequest)
+        );
+        assert_eq!(
+            permission_mode_to_policy("bypassPermissions"),
+            Some(AskForApproval::Never)
+        );
+    }
+
+    #[test]
+    fn permission_mode_to_policy_returns_none_for_unknown() {
+        // Unknown slugs are silently ignored upstream (logged + dropped),
+        // mirroring the existing "Unknown control" arm pattern.
+        assert_eq!(permission_mode_to_policy(""), None);
+        assert_eq!(permission_mode_to_policy("acceptEdits"), None);
+        assert_eq!(permission_mode_to_policy("on-request"), None);
+    }
 
     #[test]
     fn parse_approval_response_supports_terminal_labels() {
