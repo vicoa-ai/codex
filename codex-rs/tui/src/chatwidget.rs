@@ -1437,11 +1437,24 @@ impl ChatWidget {
     }
 
     pub(crate) fn add_warning_message(&mut self, message: String) {
+        // Mirror to Vicoa as an agent note so the mobile chat surfaces the
+        // same warning the local TUI is showing (e.g. fallback model metadata,
+        // model verification warnings). Without this, mobile users would see
+        // the model+effort change but not the reason a request later fails.
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            vicoa.send_note(format!("⚠ {message}"));
+        }
         self.add_to_history(history_cell::new_warning_event(message));
         self.request_redraw();
     }
 
     pub(crate) fn add_error_message(&mut self, message: String) {
+        // Mirror to Vicoa as an agent note (see add_warning_message).
+        // Covers the unsupported-model 400, slash-command failures,
+        // stream errors, etc. — anything the TUI surfaces as a red row.
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            vicoa.send_note(format!("❌ {message}"));
+        }
         self.add_to_history(history_cell::new_error_event(message));
         self.request_redraw();
     }

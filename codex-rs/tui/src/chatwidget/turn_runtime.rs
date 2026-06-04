@@ -344,6 +344,13 @@ impl ChatWidget {
         self.input_queue.submit_pending_steers_after_interrupt = false;
         self.flush_answer_stream_with_separator();
         self.finalize_turn();
+        // Mirror to Vicoa so the mobile chat sees the same error the TUI
+        // is showing (e.g. "model is not supported with ChatGPT account").
+        // The bridge sends it as an agent note so it lands in the same
+        // timeline as the user's prior `setting=model` change.
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            vicoa.send_note(format!("❌ {message}"));
+        }
         self.add_to_history(history_cell::new_error_event(message));
         self.set_ambient_pet_notification(
             crate::pets::PetNotificationKind::Failed,
@@ -443,6 +450,14 @@ impl ChatWidget {
         let message = message.into();
         if !self.warning_display_state.should_display(&message) {
             return;
+        }
+        // Mirror to Vicoa as an agent note so mobile users see the same
+        // warning (e.g. "Model metadata for `gpt-5.4` not found ...")
+        // alongside their preceding model-change action. Dedup via
+        // warning_display_state above ensures we don't spam Vicoa with
+        // the same fallback-metadata message on every turn.
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            vicoa.send_note(format!("⚠ {message}"));
         }
         self.add_to_history(history_cell::new_warning_event(message));
         self.request_redraw();
