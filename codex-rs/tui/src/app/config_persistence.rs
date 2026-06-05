@@ -169,12 +169,16 @@ impl App {
                 /*collaboration_mode*/ None,
                 /*personality*/ None,
             )));
-        self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
-            history_cell::new_info_event(
-                format!("Permissions updated to {display_label}"),
-                /*hint*/ None,
-            ),
-        )));
+        // Settings-change confirmation: mirror to dashboard with
+        // requires_user_input=true so the mobile chat shows the same
+        // "Permissions updated to X" line the TUI does AND status flips
+        // to "Awaiting Input" in a single POST. See approval_preset_actions
+        // for the rationale (race-free atomic vs. InsertHistoryCell +
+        // separate request_input_for_last_message).
+        self.app_event_tx.send(AppEvent::AddSettingsInfoMessage {
+            message: format!("Permissions updated to {display_label}"),
+            hint: None,
+        });
         true
     }
 
@@ -580,7 +584,12 @@ impl App {
         }
 
         if let Some(label) = permissions_history_label {
-            self.chat_widget.add_info_message(
+            // Settings-flow confirmation — fires when Auto-review is
+            // toggled and the policy bundle is realigned. add_settings_info_message
+            // inserts the TUI cell AND mirrors the note to the dashboard
+            // with requires_user_input=true atomically (no race between
+            // the send and the request_input PATCH).
+            self.chat_widget.add_settings_info_message(
                 format!("Permissions updated to {label}"),
                 /*hint*/ None,
             );

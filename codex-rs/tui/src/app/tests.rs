@@ -1699,17 +1699,20 @@ default_permissions = "locked-down"
             personality: None,
         }
     );
-    let cell = match app_event_rx.try_recv() {
-        Ok(AppEvent::InsertHistoryCell(cell)) => cell,
-        other => panic!("expected InsertHistoryCell event, got {other:?}"),
+    // apply_permission_profile_selection now mirrors the
+    // /permissions-picker confirmation through the AddSettingsInfoMessage
+    // event instead of a raw InsertHistoryCell — the handler inserts the
+    // same TUI history cell AND mirrors the note to the dashboard with
+    // requires_user_input=true (atomic, no race against
+    // request_input_for_last_message). See chatwidget::add_settings_info_message.
+    let message = match app_event_rx.try_recv() {
+        Ok(AppEvent::AddSettingsInfoMessage { message, hint }) => {
+            assert_eq!(hint, None, "settings-change confirmation has no hint");
+            message
+        }
+        other => panic!("expected AddSettingsInfoMessage event, got {other:?}"),
     };
-    let rendered = cell
-        .display_lines(/*width*/ 120)
-        .into_iter()
-        .map(|line| line.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(rendered.contains("Permissions updated to locked-down"));
+    assert!(message.contains("Permissions updated to locked-down"));
     Ok(())
 }
 

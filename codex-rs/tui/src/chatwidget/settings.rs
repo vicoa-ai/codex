@@ -14,6 +14,7 @@ impl ChatWidget {
         }
     }
 
+
     /// Set the approval policy in the widget's config copy.
     pub(crate) fn set_approval_policy(&mut self, policy: AskForApproval) {
         if let Err(err) = self
@@ -708,6 +709,13 @@ impl ChatWidget {
     pub(crate) fn set_collaboration_mask_from_user_action(&mut self, mask: CollaborationModeMask) {
         self.set_collaboration_mask(mask);
         self.submit_collaboration_mode_settings_update();
+        // No standalone vicoa_request_input_for_last_message PATCH —
+        // set_collaboration_mask now sends the "Model changed to X for Y
+        // mode." confirmation via add_settings_info_message, which posts
+        // the agent note with requires_user_input=true atomically. That
+        // single POST is the canonical status flip; the PATCH the
+        // previous implementation made could land first and get pinned
+        // to a stale message id, leaving mobile stuck on "Active".
     }
 
     /// Update the active collaboration mask.
@@ -756,7 +764,12 @@ impl ChatWidget {
             message.push_str(" for ");
             message.push_str(next_mode.display_name());
             message.push_str(" mode.");
-            self.add_info_message(message, /*hint*/ None);
+            // Settings-change confirmation: atomic POST (send note +
+            // requires_user_input=true). The legacy add_info_message +
+            // separate vicoa_request_input_for_last_message could leave
+            // mobile status stuck on "Active" if the PATCH won the race
+            // against the POST.
+            self.add_settings_info_message(message, /*hint*/ None);
         }
         self.request_redraw();
     }

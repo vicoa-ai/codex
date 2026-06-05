@@ -321,12 +321,34 @@ pub(super) fn drain_insert_history(
 ) -> Vec<Vec<ratatui::text::Line<'static>>> {
     let mut out = Vec::new();
     while let Ok(ev) = rx.try_recv() {
-        if let AppEvent::InsertHistoryCell(cell) = ev {
-            let mut lines = cell.display_lines(/*width*/ 80);
-            if !cell.is_stream_continuation() && !out.is_empty() && !lines.is_empty() {
-                lines.insert(0, "".into());
+        match ev {
+            AppEvent::InsertHistoryCell(cell) => {
+                let mut lines = cell.display_lines(/*width*/ 80);
+                if !cell.is_stream_continuation() && !out.is_empty() && !lines.is_empty() {
+                    lines.insert(0, "".into());
+                }
+                out.push(lines)
             }
-            out.push(lines)
+            // Settings-flow confirmations now flow through this event so
+            // they can both insert a TUI history cell AND mirror to the
+            // vicoa bridge as a `requires_user_input=true` agent note in
+            // a single POST. The handler runs in event_dispatch.rs and
+            // calls chatwidget::add_settings_info_message, which inserts
+            // a new_info_event cell — so for the tests' purposes the
+            // event is equivalent to InsertHistoryCell(new_info_event).
+            // Without this expansion, tests like
+            // permissions_selection_emits_history_cell_* see zero cells
+            // because the chatwidget-level harness doesn't run the
+            // dispatcher.
+            AppEvent::AddSettingsInfoMessage { message, hint } => {
+                let cell = crate::history_cell::new_info_event(message, hint);
+                let mut lines = cell.display_lines(/*width*/ 80);
+                if !out.is_empty() && !lines.is_empty() {
+                    lines.insert(0, "".into());
+                }
+                out.push(lines);
+            }
+            _ => {}
         }
     }
     out

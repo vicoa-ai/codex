@@ -253,6 +253,20 @@ pub(crate) enum AppEvent {
     /// session_config dict — see VicoaBridge::notify_session_config_changed.
     VicoaSessionConfigChanged(serde_json::Value),
 
+    /// Insert a settings-change confirmation cell into the TUI history AND
+    /// mirror it to the dashboard as a `requires_user_input=true` agent note
+    /// (one POST, no race). Replaces the legacy `InsertHistoryCell` +
+    /// standalone `request_input_for_last_message` PATCH used by the
+    /// /permissions picker — that pair races the PATCH against the POST
+    /// and leaves status stuck at "Active". Used by callers that dispatch
+    /// via the event channel (e.g. selection closures in
+    /// `permission_popups.rs`); code paths with direct `&mut ChatWidget`
+    /// should call `add_settings_info_message`.
+    AddSettingsInfoMessage {
+        message: String,
+        hint: Option<String>,
+    },
+
     /// Approve one retry of a recent auto-review denial selected in the TUI.
     ApproveRecentAutoReviewDenial {
         thread_id: ThreadId,

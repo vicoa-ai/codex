@@ -237,14 +237,13 @@ impl ChatWidget {
             // reference the command verbatim.
             let slash_text = user_message.text.clone();
             let _ = self.submit_queued_slash_prompt(user_message);
-            // Slash commands mostly mutate local UI state (mode switch,
-            // session reset, etc.) and don't emit anything the existing
-            // agent-message mirror would relay. Without an explicit
-            // acknowledgment the dashboard has no signal that the
-            // command was even received, let alone executed. Send a
-            // tiny note so the user sees it landed. (Local-typed slash
-            // commands have the same gap — addressing only the Vicoa
-            // path here since that's where the silence is felt.)
+            // Generic acknowledgment so the dashboard has a signal that
+            // the slash command was received, even for commands that
+            // don't emit an `add_info_message` (e.g. /diff, /copy). The
+            // info-message hook still mirrors the actual result text for
+            // commands like /plan, /model, /permissions on top of this —
+            // both are useful: the ack is the "received" marker, the
+            // info message is the "applied" outcome.
             if from_vicoa && let Some(vicoa) = self.vicoa.as_ref() {
                 let command = slash_text
                     .trim_start()
@@ -253,7 +252,7 @@ impl ChatWidget {
                     .unwrap_or("")
                     .to_string();
                 if !command.is_empty() {
-                    vicoa.send_note(format!("✅ Codex executed `{command}`."));
+                    vicoa.send_note(format!("Codex executed `{command}`."));
                 }
             }
         } else if should_queue {

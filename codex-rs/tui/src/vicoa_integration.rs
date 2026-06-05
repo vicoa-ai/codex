@@ -2,8 +2,12 @@ use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ToolRequestUserInputAnswer;
 use codex_app_server_protocol::ToolRequestUserInputQuestion;
 use codex_app_server_protocol::ToolRequestUserInputResponse;
+use codex_config::types::ApprovalsReviewer;
 use codex_core::vicoa_client::VicoaClient;
 use codex_protocol::config_types::CollaborationModeMask;
+use codex_protocol::models::ActivePermissionProfile;
+use codex_protocol::models::PermissionProfile;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -133,6 +137,28 @@ impl VicoaBridge {
         let client = self.client.clone();
         tokio::spawn(async move {
             let _ = client.send_agent_message(&message, false).await;
+        });
+    }
+
+    /// Send a settings-change confirmation note that ALSO marks itself as
+    /// requiring user input — one POST with `requires_user_input=true`.
+    ///
+    /// Use this after applying a model / effort / permission_mode change
+    /// (whether app- or TUI-driven). It both:
+    /// - Surfaces "Model changed to X" / "Permissions updated to Y" in the
+    ///   mobile chat so the user has visible confirmation.
+    /// - Atomically flips the chat status from "Active" to "Awaiting Input".
+    ///
+    /// This replaces the racy pattern of `send_note(msg)` followed by a
+    /// separate `request_input_for_last_message()` PATCH — those two ops
+    /// race against each other, so the PATCH can land on a stale message id
+    /// and status sticks at "Active".
+    pub fn send_settings_feedback(&self, message: String) {
+        self.client
+            .append_log(&format!("[Bridge] send_settings_feedback: {message:?}\n"));
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            let _ = client.send_agent_message(&message, true).await;
         });
     }
     pub fn on_user_interrupt(&mut self) {
@@ -311,6 +337,16 @@ impl VicoaBridge {
                         app_event_tx.send(AppEvent::VicoaSessionConfigChanged(
                             serde_json::json!({ "agent": "codex", "model": v }),
                         ));
+                        // Feedback note: confirms the change in mobile chat
+                        // AND flips status from "Active" to "Awaiting Input"
+                        // in a single POST (the racy
+                        // send_note+request_input_for_last_message pair the
+                        // previous VicoaRequestUserInput dispatch used could
+                        // leave status stuck on "Active").
+                        app_event_tx.send(AppEvent::AddSettingsInfoMessage {
+                            message: format!("Model changed to {v}"),
+                            hint: None,
+                        });
                         return;
                     }
                     ("effort", v) if !v.is_empty() => {
@@ -354,17 +390,26 @@ impl VicoaBridge {
                         app_event_tx.send(AppEvent::VicoaSessionConfigChanged(
                             serde_json::json!({ "agent": "codex", "reasoning_effort": v }),
                         ));
+                        // Atomic feedback + status flip (see model arm).
+                        app_event_tx.send(AppEvent::AddSettingsInfoMessage {
+                            message: format!("Reasoning effort set to {v}"),
+                            hint: None,
+                        });
                         return;
                     }
                     ("permission_mode", v) if !v.is_empty() => {
-                        // Map vicoa's bundled slug to AskForApproval. The
-                        // sandbox + collab parts of the spawn-time bundle
-                        // (headless/codex/permission_translate.py) aren't
-                        // representable via Op::OverrideTurnContext — only
-                        // approval_policy fires mid-session. Practical UX:
-                        // "plan" → untrusted (writes still prompt for
-                        // approval); "default" → on-request; "bypass" → never.
-                        let Some(policy) = permission_mode_to_policy(v) else {
+                        // Map vicoa's bundled slug to the full
+                        // (approval_policy, sandbox profile, active_profile)
+                        // triple. The earlier single-field approach only
+                        // flipped approval_policy, leaving the sandbox at
+                        // whatever spawn-time set it to — so picking "plan"
+                        // mid-session would auto-approve reads but writes
+                        // could still go through after a quick approval.
+                        // Dispatching the full PermissionProfile bundle
+                        // enforces the sandbox (read-only for plan, full
+                        // access for bypass) the same way the spawn-time
+                        // headless/codex/permission_translate.py does.
+                        let Some(bundle) = permission_mode_bundle(v) else {
                             codex_core::vicoa_client::append_to_wrapper_log(
                                 &log_path,
                                 &format!(
@@ -376,10 +421,61 @@ impl VicoaBridge {
                         codex_core::vicoa_client::append_to_wrapper_log(
                             &log_path,
                             &format!(
-                                "[Bridge] control: permission_mode {v:?} -> AskForApproval={policy:?}\n"
+                                "[Bridge] control: permission_mode {v:?} -> approval={:?} active={:?}\n",
+                                bundle.approval, bundle.active_profile.as_ref().map(|a| &a.id)
                             ),
                         );
-                        app_event_tx.send(AppEvent::UpdateAskForApprovalPolicy(policy));
+                        // OverrideTurnContext applies the bundle to the
+                        // agent's next turn (sandbox + approval). The
+                        // separate Update* events below run the per-action
+                        // handlers in event_dispatch.rs that update the
+                        // chat_widget cache, sync_active_thread_*, and
+                        // PATCH session_config — mirroring the canonical
+                        // /permissions picker flow at event_dispatch.rs:1268.
+                        app_event_tx.send(AppEvent::CodexOp(
+                            AppCommand::override_turn_context(
+                                /*cwd*/ None,
+                                /*approval_policy*/ Some(bundle.approval),
+                                /*approvals_reviewer*/ Some(
+                                    ApprovalsReviewer::User,
+                                ),
+                                /*permission_profile*/ bundle.permission_profile.clone(),
+                                /*active_permission_profile*/ bundle
+                                    .active_profile
+                                    .clone(),
+                                /*windows_sandbox_level*/ None,
+                                /*model*/ None,
+                                /*effort*/ None,
+                                /*summary*/ None,
+                                /*service_tier*/ None,
+                                /*collaboration_mode*/ None,
+                                /*personality*/ None,
+                            ),
+                        ));
+                        app_event_tx
+                            .send(AppEvent::UpdateAskForApprovalPolicy(bundle.approval));
+                        if let Some(active) = bundle.active_profile {
+                            app_event_tx
+                                .send(AppEvent::UpdateActivePermissionProfile(active));
+                        }
+                        // Mirror the canonical preset flow at
+                        // permission_popups.rs:262 — switching modes also
+                        // resets the reviewer back to User (so a previously
+                        // selected Auto-review doesn't keep gating commands
+                        // after the dashboard picks Plan/Default/YOLO).
+                        app_event_tx.send(AppEvent::UpdateApprovalsReviewer(
+                            ApprovalsReviewer::User,
+                        ));
+                        // Atomic feedback + status flip. UpdateAskForApprovalPolicy
+                        // and UpdateActivePermissionProfile arms no longer
+                        // call vicoa_request_input_for_last_message (the
+                        // racy path), so this is the only place that flips
+                        // status for an app-driven permission_mode change.
+                        let label = permission_mode_display_label(v);
+                        app_event_tx.send(AppEvent::AddSettingsInfoMessage {
+                            message: format!("Permissions updated to {label}"),
+                            hint: None,
+                        });
                         return;
                     }
                     ("ask_user_question", v) if v.starts_with("submit:") => {
@@ -968,25 +1064,95 @@ fn parse_approval_response(message: &str) -> Option<codex_protocol::protocol::Re
     }
 }
 
-/// Map vicoa's bundled `permission_mode` slug to the single AskForApproval
-/// value the bridge can dispatch mid-session via
-/// `AppEvent::UpdateAskForApprovalPolicy`. The sandbox + collab parts of
-/// the spawn-time bundle (see headless/codex/permission_translate.py) are
-/// NOT applied — only approval_policy. See
-/// plans/inprogress/mid-session-mode-switching.md §"Bridge mapping" for
-/// the full rationale.
-fn permission_mode_to_policy(slug: &str) -> Option<AskForApproval> {
+/// The triple of settings that vicoa's bundled `permission_mode` slug
+/// expands to. Mirrors `integrations/headless/codex/permission_translate.py`
+/// so spawn-time and mid-session changes converge on the same effective
+/// sandbox / approval state.
+///
+/// `permission_profile` / `active_profile` are `None` for `default`, which
+/// leaves the user's `~/.codex/config.toml` workspace-write defaults in
+/// place — matches the headless translator's behavior of only flipping
+/// network_access for that mode.
+struct PermissionBundle {
+    approval: AskForApproval,
+    permission_profile: Option<PermissionProfile>,
+    active_profile: Option<ActivePermissionProfile>,
+}
+
+// Auto-review gap: the codex `/permissions` picker exposes an "Auto-review"
+// mode when guardian_approval is enabled (Default approval policy + the
+// `approvals_reviewer = AutoReview` flag). The mobile agent_catalog has no
+// matching slug today, so:
+// - app → wrapper: there's no `auto-review` control verb to send.
+// - wrapper → app: the UpdateAskForApprovalPolicy reverse-mapping below
+//   collapses OnRequest into `default`, so the mobile pill renders the
+//   same as plain Default and the AutoReview reviewer flag is lost.
+// Closing this gap requires (1) a new `autoReview` slug in all three
+// catalog copies, (2) routing UpdateApprovalsReviewer through
+// notify_session_config_changed, (3) a forward arm here that dispatches
+// UpdateApprovalsReviewer(AutoReview) + UpdateAskForApprovalPolicy(OnRequest)
+// + UpdateActivePermissionProfile(:workspace), and (4) spawn-time
+// integration in permission_translate.py. Tracked as a follow-up — out
+// of scope for the immediate mid-session status/echo fixes.
+fn permission_mode_bundle(slug: &str) -> Option<PermissionBundle> {
     match slug {
-        "plan" => Some(AskForApproval::UnlessTrusted),
-        "default" => Some(AskForApproval::OnRequest),
-        "bypassPermissions" => Some(AskForApproval::Never),
+        "plan" => Some(PermissionBundle {
+            approval: AskForApproval::UnlessTrusted,
+            permission_profile: Some(PermissionProfile::read_only()),
+            active_profile: Some(ActivePermissionProfile::read_only()),
+        }),
+        "default" => Some(PermissionBundle {
+            approval: AskForApproval::OnRequest,
+            // Keep the user's sandbox config (workspace-write w/ their
+            // network_access setting). The headless translator only sets
+            // network_access=true here; mid-session we leave the active
+            // sandbox alone — flipping it would clobber any user override.
+            permission_profile: None,
+            active_profile: None,
+        }),
+        "bypassPermissions" => Some(PermissionBundle {
+            approval: AskForApproval::Never,
+            // Disable the sandbox entirely (matches headless
+            // sandbox_mode=danger-full-access). The built-in
+            // ":danger-full-access" id is what `/permissions` would use.
+            permission_profile: Some(PermissionProfile::Disabled),
+            active_profile: Some(ActivePermissionProfile::new(
+                BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS,
+            )),
+        }),
         _ => None,
+    }
+}
+
+/// Kept for backwards reference (the single-field approach). The new
+/// implementation in `permission_mode_bundle` includes sandbox + active
+/// profile.
+#[allow(dead_code)]
+fn permission_mode_to_policy(slug: &str) -> Option<AskForApproval> {
+    permission_mode_bundle(slug).map(|b| b.approval)
+}
+
+/// Human label shown in the chat feedback note ("Permissions updated to X")
+/// for a vicoa permission_mode slug. Matches the labels used in the mobile
+/// agent_catalog so the confirmation reads identically to what the user
+/// tapped in the gear pill.
+fn permission_mode_display_label(slug: &str) -> &'static str {
+    match slug {
+        "plan" => "Plan",
+        "default" => "Default",
+        "bypassPermissions" => "Full Access",
+        // Catalog should not send unknown slugs; the parser arm dropped
+        // them already. Fall through to a generic label rather than
+        // leaking the raw string into the chat.
+        _ => "the selected mode",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::parse_approval_response;
+    use super::permission_mode_bundle;
+    use super::permission_mode_display_label;
     use super::permission_mode_to_policy;
     use codex_app_server_protocol::AskForApproval;
     use codex_protocol::protocol::ReviewDecision;
@@ -1032,6 +1198,43 @@ mod tests {
         assert_eq!(
             parse_approval_response("No, and tell Codex what to do differently (esc)"),
             Some(ReviewDecision::Abort)
+        );
+    }
+
+    #[test]
+    fn permission_mode_display_label_matches_catalog_labels() {
+        // Labels must match the mobile agent_catalog so the chat feedback
+        // ("Permissions updated to X") reads the same as the user's tap.
+        assert_eq!(permission_mode_display_label("plan"), "Plan");
+        assert_eq!(permission_mode_display_label("default"), "Default");
+        assert_eq!(
+            permission_mode_display_label("bypassPermissions"),
+            "Full Access"
+        );
+    }
+
+    #[test]
+    fn permission_mode_display_label_falls_back_for_unknown() {
+        // Unknown slugs should never reach the label fn (the parser arm
+        // drops them via permission_mode_bundle returning None), but if
+        // they do, surface a generic phrase rather than the raw slug.
+        assert_eq!(permission_mode_display_label("auto"), "the selected mode");
+        assert_eq!(permission_mode_display_label(""), "the selected mode");
+    }
+
+    #[test]
+    fn permission_mode_bundle_keeps_full_access_profile() {
+        // YOLO mode must include the danger-full-access active profile so
+        // the canonical UpdateActivePermissionProfile arm flips both
+        // sandbox AND approval policy mid-session. Earlier single-field
+        // approach left the sandbox at spawn-time setting and writes
+        // could still go through after approval.
+        let bundle = permission_mode_bundle("bypassPermissions")
+            .expect("bypassPermissions maps to a bundle");
+        assert_eq!(bundle.approval, AskForApproval::Never);
+        assert_eq!(
+            bundle.active_profile.as_ref().map(|a| a.id.as_str()),
+            Some(":danger-full-access")
         );
     }
 

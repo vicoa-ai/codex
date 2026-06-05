@@ -352,6 +352,13 @@ impl App {
                 // /permissions changes).
                 self.chat_widget.vicoa_notify_session_config_changed(delta);
             }
+            AppEvent::AddSettingsInfoMessage { message, hint } => {
+                // Single TUI-history insert + atomic agent-note POST that
+                // also flips chat status. Used by closures that need to
+                // emit the confirmation through the event channel rather
+                // than directly via add_settings_info_message.
+                self.chat_widget.add_settings_info_message(message, hint);
+            }
             AppEvent::AppendMessageHistoryEntry { thread_id, text } => {
                 self.append_message_history_entry(thread_id, text);
             }
@@ -802,6 +809,13 @@ impl App {
                         serde_json::json!({ "agent": "codex", "reasoning_effort": e.to_string() }),
                     );
                 }
+                // Status flip is NOT done here — that races against the
+                // sibling PersistModelSelection / AddSettingsInfoMessage
+                // POSTs which create the canonical confirmation. The
+                // standalone PATCH could land on a stale message id and
+                // leave status stuck on "Active". Settings flows that
+                // want a status flip dispatch AddSettingsInfoMessage or
+                // use add_settings_info_message directly.
             }
             AppEvent::UpdateModel(model) => {
                 self.chat_widget.set_model(&model);
@@ -815,6 +829,9 @@ impl App {
                 self.chat_widget.vicoa_notify_session_config_changed(
                     serde_json::json!({ "agent": "codex", "model": model }),
                 );
+                // Status flip is owned by the settings-flow confirmation
+                // (PersistModelSelection / AddSettingsInfoMessage) — see
+                // the UpdateReasoningEffort arm above.
             }
             AppEvent::UpdatePersonality(personality) => {
                 self.on_update_personality(personality);
@@ -1358,7 +1375,6 @@ impl App {
                             message.push(' ');
                             message.push_str(label);
                         }
-                        self.chat_widget.add_info_message(message, /*hint*/ None);
                         // PATCH session_config so mobile sees the local
                         // /model picker change. Effort is included only if
                         // the user picked one (None means "use model default").
@@ -1373,6 +1389,16 @@ impl App {
                                 serde_json::Value::String(e.to_string());
                         }
                         self.chat_widget.vicoa_notify_session_config_changed(delta);
+                        // Settings-flow confirmation: send the info note
+                        // with requires_user_input=true so the mobile chat
+                        // receives the message AND status flips to
+                        // "Awaiting Input" in a single POST (atomic). The
+                        // legacy add_info_message + separate
+                        // vicoa_request_input_for_last_message racers up
+                        // the two HTTP calls and leaves status stuck on
+                        // "Active" if the PATCH lands first.
+                        self.chat_widget
+                            .add_settings_info_message(message, /*hint*/ None);
                     }
                     Err(err) => {
                         tracing::error!(
@@ -1556,8 +1582,19 @@ impl App {
                         serde_json::json!({ "agent": "codex", "permission_mode": slug }),
                     );
                 }
+                // Status flip is owned by the settings-flow confirmation
+                // (AddSettingsInfoMessage from the /permissions picker or
+                // the bridge's permission_mode arm) — not done here. The
+                // standalone PATCH the previous implementation used could
+                // race ahead of the new agent note and leave status stuck
+                // on "Active".
             }
             AppEvent::UpdateActivePermissionProfile(active_permission_profile) => {
+                // Capture the id BEFORE the value is moved into config
+                // operations below — needed for the trailing vicoa PATCH so
+                // mobile sees the new permission mode after a `/permissions`
+                // picker change.
+                let active_profile_id = active_permission_profile.id.clone();
                 let mut config = self.config.clone();
                 let Some(permission_profile) = self
                     .try_set_builtin_active_permission_profile_on_config(
@@ -1624,6 +1661,23 @@ impl App {
                             tx,
                         );
                     }
+                }
+                // Sync to vicoa-app: reverse-map the built-in active profile
+                // id to vicoa's bundled slug + PATCH session_config. Status
+                // flip is owned by AddSettingsInfoMessage from the
+                // /permissions picker or bridge — see the
+                // UpdateAskForApprovalPolicy arm above for the race the
+                // standalone request_input_for_last_message PATCH caused.
+                let vicoa_slug = match active_profile_id.as_str() {
+                    ":read-only" => Some("plan"),
+                    ":workspace" => Some("default"),
+                    ":danger-full-access" => Some("bypassPermissions"),
+                    _ => None,
+                };
+                if let Some(slug) = vicoa_slug {
+                    self.chat_widget.vicoa_notify_session_config_changed(
+                        serde_json::json!({ "agent": "codex", "permission_mode": slug }),
+                    );
                 }
             }
             AppEvent::SelectPermissionProfile(selection) => {

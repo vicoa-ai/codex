@@ -260,12 +260,18 @@ impl ChatWidget {
                 active_permission_profile.clone(),
             ));
             tx.send(AppEvent::UpdateApprovalsReviewer(approvals_reviewer));
-            tx.send(AppEvent::InsertHistoryCell(Box::new(
-                history_cell::new_info_event(
-                    format!("Permissions updated to {label}"),
-                    /*hint*/ None,
-                ),
-            )));
+            // Settings-change confirmation: AddSettingsInfoMessage inserts
+            // the TUI history cell AND mirrors the note to the dashboard
+            // with requires_user_input=true (atomic). Replaces the prior
+            // InsertHistoryCell which silently bypassed the bridge — the
+            // mobile chat received no echo for /permissions selections,
+            // and any sibling vicoa_request_input_for_last_message PATCH
+            // racing against the next agent message could leave status
+            // stuck on "Active".
+            tx.send(AppEvent::AddSettingsInfoMessage {
+                message: format!("Permissions updated to {label}"),
+                hint: None,
+            });
         })]
     }
 

@@ -1420,6 +1420,34 @@ impl ChatWidget {
     }
 
     pub(crate) fn add_info_message(&mut self, message: String, hint: Option<String>) {
+        // Mirror to Vicoa as an agent note so the mobile chat surfaces the
+        // same confirmation the TUI shows — e.g. "Model changed to
+        // gpt-5.4-mini medium for Plan mode" after /plan, "Set permission
+        // mode to ..." after /permissions. Without this, the mobile pill
+        // updates silently and the user only sees a generic
+        // "Codex executed /X" line that doesn't carry the result.
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            vicoa.send_note(message.clone());
+        }
+        self.add_to_history(history_cell::new_info_event(message, hint));
+        self.request_redraw();
+    }
+
+    /// Same as `add_info_message` for the TUI history, but mirrors to Vicoa
+    /// with `requires_user_input=true` so the agent message and the
+    /// status flip from "Active" to "Awaiting Input" land in a single POST.
+    ///
+    /// Use this for settings-change confirmations ("Model changed to X",
+    /// "Permissions updated to Y", "Reasoning effort set to Z") that fire
+    /// either from a TUI picker (`/model`, `/permissions`, `/plan`) or from
+    /// a dashboard control message. Mixing the legacy `add_info_message` +
+    /// separate `vicoa_request_input_for_last_message` racers up the two
+    /// HTTP calls — the PATCH can land BEFORE the note's POST, leaving
+    /// mobile stuck at "Active".
+    pub(crate) fn add_settings_info_message(&mut self, message: String, hint: Option<String>) {
+        if let Some(vicoa) = self.vicoa.as_ref() {
+            vicoa.send_settings_feedback(message.clone());
+        }
         self.add_to_history(history_cell::new_info_event(message, hint));
         self.request_redraw();
     }
